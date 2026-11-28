@@ -159,7 +159,7 @@ impl OutArgs {
                     std::process::exit(2);
                 }
             }),
-            tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default(),
+            tex_remap: Default::default(), ped_tints: Default::default(), part_skins: Default::default(), part_decorations: Default::default(), skin_tone: 0, part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(), part_hidden: Default::default(), part_layers: Default::default(),
         }
     }
 }
@@ -1003,9 +1003,11 @@ enum Cmd {
         /// Use outfit N (0 = the first) of the game's outfit list for this
         /// model instead of its own parts: clothes, skin meshes, head, eyes
         /// and teeth (`ped-look` lists the outfits). The head gets the face
-        /// its outfit item names, and parts with a stored tint their tint.
-        /// Stored flat colours, colour tags, the body skin tone and strand
-        /// hair are viewer features and are not in the export (see --hair).
+        /// its outfit item names. Clothing is coloured as the viewer colours
+        /// it: the item's stored flat colour, else its garment preset (with
+        /// the preset's fabric: tiles, prints and trims), else its tint.
+        /// Colour tags, the body skin tone and strand hair are viewer
+        /// features and are not in the export (see --hair).
         /// A model with no parts of its own (`cs_mandy`) uses outfit 0 when
         /// neither this nor --parts is given.
         #[arg(long)]
@@ -1939,8 +1941,15 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                         eo.skin_tone = t;
                     }
                 }
-                if p.colour.is_none() && p.preset_colours.iter().any(|c| c.is_some()) {
+                // as the viewer colours a part: its stored flat colour (ARGB),
+                // else its garment preset (with the preset's fabric), else its tint
+                if let Some(c) = p.colour {
+                    eo.part_flat_colours.insert(p.drawable.clone(), [c[1], c[2], c[3]]);
+                } else if p.preset_colours.iter().any(|c| c.is_some()) {
                     eo.part_colours.insert(p.drawable.clone(), p.preset_colours.clone());
+                    if let Some(h) = p.preset.as_deref().and_then(|h| u32::from_str_radix(h, 16).ok()) {
+                        eo.part_presets.insert(p.drawable.clone(), h);
+                    }
                 }
                 if let Some((pal, t)) = p.tint.as_ref().and_then(|t| Some((u32::from_str_radix(&t.palette, 16).ok()?, t))) {
                     eo.ped_tints.insert(p.drawable.clone(), (pal, t.rows));

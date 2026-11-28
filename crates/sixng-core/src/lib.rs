@@ -27,6 +27,7 @@ pub mod skinspec;
 pub mod batches;
 pub mod drawable;
 pub mod export;
+pub mod fabric;
 pub mod furlink;
 pub mod hairexport;
 pub mod hairgen;
