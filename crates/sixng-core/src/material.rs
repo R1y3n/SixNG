@@ -90,6 +90,8 @@ const FAMILIES: &[(&str, &str, &str, &str)] = &[
 /// from formats and channel statistics, not from names.
 pub const SLOTS: &[(&str, &str)] = &[
     ("c8e8c282", "base_color (sRGB)"),
+    // not a shader parameter: the export puts the map in under its record key
+    ("7afafb01", crate::skinspec::FACE_MAP_ROLE),
     ("1e77bf4c", "normal (BC1, XY in RG, DirectX green)"),
     ("84c69350", "normal (BC5, DirectX green)"),
     ("58b6e707", "normal (BC5, DirectX green)"),

@@ -2268,18 +2268,31 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
     let tex = |param_hash: &str, h: u64| crate::drawable::TexRef { param: 0, param_hash: param_hash.into(), hash64: format!("{h:016x}"), hash32: String::new() };
     // the keyed textures of the face's preset (wrinkle region masks, face
     // region mask ...): no shader slot is known for them, so each goes in
-    // under its key as the parameter hash
-    let extras = |albedo: u64| -> Vec<(u32, u64)> {
+    // under its key as the parameter hash. Then the undecoded face map the
+    // face's material record pairs with its normal map (`skinspec`), under
+    // its record key, raw.
+    let extras = |albedo: u64, normal: u64| -> Vec<(u32, u64)> {
         if !crate::headskin::is_head(name) {
             return Vec::new();
         }
-        crate::headskin::get(&game_root(a)).map(|t| t.extras_of(albedo).to_vec()).unwrap_or_default()
+        let mut v = crate::headskin::get(&game_root(a)).map(|t| t.extras_of(albedo).to_vec()).unwrap_or_default();
+        if let Some(&m) = crate::skinspec::face_maps(&game_root(a)).ok().and_then(|t| t.get(&normal)) {
+            v.push((crate::skinspec::KEY_FACE_MAP, m));
+        }
+        v
     };
-    let extras_json = |albedo: u64| -> serde_json::Value {
+    let extras_json = |albedo: u64, normal: u64| -> serde_json::Value {
         let set = crate::ttpf::global(&game_root(a));
-        extras(albedo)
+        extras(albedo, normal)
             .iter()
-            .map(|&(k, h)| serde_json::json!({"key": format!("{k:08x}"), "texture": format!("{h:016x}"), "in_game_files": set.get(h).is_some(), "what": crate::headskin::extra_role(k)}))
+            .map(|&(k, h)| {
+                let mut x = serde_json::json!({"key": format!("{k:08x}"), "texture": format!("{h:016x}"), "in_game_files": set.get(h).is_some(), "what": crate::material::slot_role(&format!("{k:08x}"))});
+                if k == crate::skinspec::KEY_FACE_MAP {
+                    x["decoded"] = false.into();
+                    x["paired_with"] = serde_json::json!({"key": format!("{:08x}", crate::skinspec::KEY_FACE_NORMAL), "texture": format!("{normal:016x}"), "is": "this face's normal map"});
+                }
+                x
+            })
             .collect()
     };
     // the face the outfit item names, on every shader without a colour texture
@@ -2317,13 +2330,13 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                             s.textures.retain(|t| t.param_hash != "1e77bf4c");
                             s.textures.push(tex("1e77bf4c", nrm));
                         }
-                        s.textures.extend(extras(alb).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
+                        s.textures.extend(extras(alb, nrm).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
                         put_spec(&mut s);
                     }
                     s
                 })
                 .collect();
-            let mut rec = serde_json::json!({"source": "outfit item", "group": "", "index": 0, "count": 1, "albedo": format!("{alb:016x}"), "normal": format!("{nrm:016x}"), "extra_textures": extras_json(alb)});
+            let mut rec = serde_json::json!({"source": "outfit item", "group": "", "index": 0, "count": 1, "albedo": format!("{alb:016x}"), "normal": format!("{nrm:016x}"), "extra_textures": extras_json(alb, nrm)});
             if let Some(sp) = spec {
                 rec["spec"] = serde_json::json!({
                     "material": format!("{:016x}", sp.material),
@@ -2356,7 +2369,7 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         item.warnings.push("head skin: no face texture found".into());
         return None;
     };
-    let rec = serde_json::json!({"source": c.source, "group": c.group, "index": c.index, "count": c.count, "albedo": format!("{:016x}", c.skin.albedo), "normal": format!("{:016x}", c.skin.normal), "extra_textures": extras_json(c.skin.albedo)});
+    let rec = serde_json::json!({"source": c.source, "group": c.group, "index": c.index, "count": c.count, "albedo": format!("{:016x}", c.skin.albedo), "normal": format!("{:016x}", c.skin.normal), "extra_textures": extras_json(c.skin.albedo, c.skin.normal)});
     let sh = shaders
         .iter()
         .map(|s| {
@@ -2369,7 +2382,7 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
                     s.textures.retain(|t| t.param_hash != "1e77bf4c");
                     s.textures.push(tex("1e77bf4c", c.skin.normal));
                 }
-                s.textures.extend(extras(c.skin.albedo).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
+                s.textures.extend(extras(c.skin.albedo, c.skin.normal).iter().map(|&(k, h)| tex(&format!("{k:08x}"), h)));
                 // the face's material asset spec maps, over placeholders only
                 if let Some(sp) = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(c.skin.albedo)) {
                     for (slot, h) in [(crate::skinspec::SLOT_SPEC, sp.spec), (crate::skinspec::SLOT_SPEC2, sp.spec2)] {

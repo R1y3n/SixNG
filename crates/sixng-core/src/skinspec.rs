@@ -639,6 +639,21 @@ mod tests {
     }
 
     #[test]
+    fn a_face_record_pairs_its_map_with_its_normal_map() {
+        // as `Pso::to_json` gives a face record: the normal map (its guid) and the map
+        let list = field_name(TEXTURES);
+        let rec = json!({"guid": "2c820043ed0baac7", list.as_str(): [
+            {"Key": KEY_FACE_MAP, "Item": "6efec26070052ff5"},
+            {"Key": KEY_FACE_NORMAL, "Item": "2c820043ed0baac7"},
+        ]});
+        assert_eq!(record_face_map(&rec), Some((0x2c82_0043_ed0b_aac7, 0x6efe_c260_7005_2ff5)));
+        // a skin record (the two spec maps) has none
+        let skin = json!({list.as_str(): [{"Key": KEY_SPEC, "Item": "1"}, {"Key": KEY_SPEC2, "Item": "2"}]});
+        assert_eq!(record_face_map(&skin), None);
+        assert_eq!((KEY_FACE_NORMAL, KEY_FACE_MAP), (2_865_551_708, 2_063_268_609));
+    }
+
+    #[test]
     fn fresnel_hash() {
         assert_eq!(format!("{:08x}", crate::names::joaat_exact("fresnel")), FRESNEL_PARAM);
     }
@@ -753,4 +768,96 @@ mod tests {
         assert_eq!(t.of_albedo(0xcb95_198f_8a74_cb70), Some(Spec { material: 0x79a6_a00e_abdb_393e, spec: 1, spec2: 2 }));
         assert_eq!(t.of_albedo(5), None);
     }
+}
+
+/// Keys of a face's material record (1,644 records hold just these two):
+/// the face's normal map (the record's own guid; 893 of them are normal
+/// maps of the head-skin table's faces) and a map of the same size whose
+/// channels are not decoded (`FACE_MAP_ROLE`).
+pub const KEY_FACE_NORMAL: u32 = 0xaacc_d95c;
+pub const KEY_FACE_MAP: u32 = 0x7afa_fb01;
+/// What the export says of the face map (the material slot `7afafb01`).
+pub const FACE_MAP_ROLE: &str = "face map from the face's material asset (record key 7afafb01, paired with the face's normal map under key aaccd95c), linear; NOT DECODED: which shader slot reads it and what its channels mean are not traced (R appears to follow pores and wrinkles)";
+const FACE_MAPS_VERSION: u32 = 1;
+
+/// The (face normal map, face map) pair of one material record, when
+/// its keyed texture list has both.
+pub fn record_face_map(rec: &Value) -> Option<(u64, u64)> {
+    let (mut normal, mut map) = (0, 0);
+    for e in rec[field_name(TEXTURES).as_str()].as_array().into_iter().flatten() {
+        match e["Key"].as_u64().map(|k| k as u32) {
+            Some(KEY_FACE_NORMAL) => normal = hex(&e["Item"]),
+            Some(KEY_FACE_MAP) => map = hex(&e["Item"]),
+            _ => {}
+        }
+    }
+    (normal != 0 && map != 0).then_some((normal, map))
+}
+
+fn walk_face_maps(v: &Value, out: &mut Vec<(u64, u64)>) {
+    match v {
+        Value::Object(o) => {
+            if o.get("_struct").and_then(Value::as_str).is_some_and(|s| s.ends_with(&format!("{MATERIAL:08x}"))) {
+                out.extend(record_face_map(v));
+            }
+            o.values().for_each(|x| walk_face_maps(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| walk_face_maps(x, out)),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FaceMaps {
+    version: u32,
+    /// Face normal map -> the undecoded face map its record pairs it with.
+    maps: BTreeMap<u64, u64>,
+}
+
+/// The undecoded face map of each face normal map (`KEY_FACE_MAP`),
+/// from packs.rpf's material assets; built on first use and cached as
+/// `<work>/index/face_maps.json` (apart from `skin_spec.json`, so that
+/// builds without it keep their cache).
+pub fn face_maps(game_root: &Path) -> Result<&'static BTreeMap<u64, u64>, String> {
+    static T: OnceLock<Result<FaceMaps, String>> = OnceLock::new();
+    T.get_or_init(|| {
+        let work = crate::names::work_dir().ok_or("no work directory")?;
+        let cache = work.join("index").join("face_maps.json");
+        let ixp = crate::scan::index_path(&work.join("index"), "packs.rpf");
+        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Ok(b) = std::fs::read(&cache) {
+            if let Ok(t) = serde_json::from_slice::<FaceMaps>(&b) {
+                if t.version == FACE_MAPS_VERSION && stamp(&cache) >= stamp(&ixp) {
+                    return Ok(t);
+                }
+            }
+        }
+        let ix = crate::scan::load_index(&ixp).map_err(|e| format!("packs.rpf index ({}): {e}; index packs.rpf first", ixp.display()))?;
+        let packs = game_root.join("packs.rpf");
+        let found: Vec<(u64, u64)> = ix
+            .entries
+            .par_iter()
+            .filter(|e| e.kind == crate::classify::Kind::Pso)
+            .flat_map(|e| {
+                let mut out = Vec::new();
+                if let Some(p) = crate::scan::read_entry(&packs, e).ok().and_then(|d| crate::pso::parse(&d)) {
+                    if p.structs.contains_key(&MATERIAL) {
+                        walk_face_maps(&p.to_json(), &mut out);
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut t = FaceMaps { version: FACE_MAPS_VERSION, ..Default::default() };
+        for (a, m) in found {
+            t.maps.entry(a).or_insert(m);
+        }
+        if let Ok(b) = serde_json::to_vec(&t) {
+            let _ = crate::atomic::write(&cache, b);
+        }
+        Ok(t)
+    })
+    .as_ref()
+    .map(|t| &t.maps)
+    .map_err(|e| e.clone())
 }
