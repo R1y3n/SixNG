@@ -17,6 +17,7 @@ pub mod pedtint;
 pub mod paths;
 pub mod outfit;
 pub mod peddeco;
+pub mod tattooproj;
 pub mod pedlook;
 pub mod packparts;
 pub mod pedset;

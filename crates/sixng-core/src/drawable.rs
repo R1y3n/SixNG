@@ -621,6 +621,27 @@ pub const CABLE_RADIUS: f32 = 0.02;
 /// Streams that hold texture coordinates, in UV-set order.
 pub const UV_SLOTS: [u32; 4] = [3, 4, 14, 15];
 
+/// The UV stream in `slot` of a mesh blob with `v` vertices: 2 x s16 (1.0 =
+/// 8192, format 0x28) or 2 x f32 (0x42). None when the blob has no such
+/// stream or it is in another format.
+pub fn decode_uv_stream(blob: &[u8], h: &MeshBlobHeader, slot: u32, v: usize) -> Option<Vec<[f32; 2]>> {
+    let &(_, off, fmt) = h.sections.iter().find(|s| s.0 == slot)?;
+    let off = off as usize;
+    match fmt {
+        0x28 => blob.get(off..off + 4 * v).map(|b| {
+            b.chunks_exact(4)
+                .map(|c| [i16::from_le_bytes([c[0], c[1]]) as f32 / 8192.0, i16::from_le_bytes([c[2], c[3]]) as f32 / 8192.0])
+                .collect()
+        }),
+        0x42 => blob.get(off..off + 8 * v).map(|b| {
+            b.chunks_exact(8)
+                .map(|c| [f32::from_le_bytes(c[0..4].try_into().unwrap()), f32::from_le_bytes(c[4..8].try_into().unwrap())])
+                .collect()
+        }),
+        _ => None,
+    }
+}
+
 /// Stream 11 (format 0x27): R10G10B10A2 tangent. Checked against tangents
 /// computed from UV0 (mean |dot| 1.000) and handedness (A2 vs UV winding,
 /// correlation 0.999) on a map piece.
@@ -747,23 +768,7 @@ pub fn decode_mesh(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> Mesh {
     });
     let mut uvs = Vec::new();
     for slot in UV_SLOTS {
-        let Some((off, fmt)) = stream(slot) else { continue };
-        let uv: Option<Vec<[f32; 2]>> = match fmt {
-            // 2 x s16, 1.0 = 8192
-            0x28 => blob.get(off..off + 4 * v).map(|b| {
-                b.chunks_exact(4)
-                    .map(|c| [i16::from_le_bytes([c[0], c[1]]) as f32 / 8192.0, i16::from_le_bytes([c[2], c[3]]) as f32 / 8192.0])
-                    .collect()
-            }),
-            // 2 x f32
-            0x42 => blob.get(off..off + 8 * v).map(|b| {
-                b.chunks_exact(8)
-                    .map(|c| [f32::from_le_bytes(c[0..4].try_into().unwrap()), f32::from_le_bytes(c[4..8].try_into().unwrap())])
-                    .collect()
-            }),
-            _ => None,
-        };
-        if let Some(uv) = uv {
+        if let Some(uv) = decode_uv_stream(blob, h, slot, v) {
             uvs.push((slot, uv));
         }
     }

@@ -68,6 +68,22 @@
 //! UV set ([`uv_layout`]), which the part's material then reads through
 //! that set. The legs are not mirrored and keep their UV0.
 //!
+//! UV sets: the record (+12) and each layer (`87652efd`) name a UV set,
+//! 0..5. The bake mesh shader reads the mesh's UV set of the record for the
+//! position it rasterises at (times the record matrix) and the layer's set
+//! for the decal: the same transformed UV when the two match, else the
+//! layer's set as stored. The game draws the bake not on the ped's own
+//! mesh but on a projection mesh the record names (`50c3948e`, +120: the
+//! [`crate::meta7a::asset_id`] of a drawable such as
+//! `a_head_base_mr1_cau_000_m_tattooprojection`), which has six UV sets
+//! (streams 3, 4, 14, 15, 16, 17). The head's projection mesh has the
+//! head's UV0 as its first set; its third and fourth sets continue the
+//! upper body projection mesh's across the neck seam (the same values at
+//! the seam), so a head layer on set 3 lands on the back of the neck. A
+//! head record's layers on another set than the record's are therefore
+//! placed through the projection mesh ([`UvMap`]); the body keeps the rule
+//! above.
+//!
 //! Left out: mask decals on a layer with no ink, which the game colours at
 //! run time.
 
@@ -86,7 +102,6 @@ pub const LAYER: u32 = 0x77f0_121d;
 /// (`Name`, `Values`). A wardrobe item's decoration name is a record or a
 /// set; a set's records each go on the part of their own category (a design
 /// split over the upper body and the head, or the upper and the lower body).
-/// A set's head records are left out ([`Catalogue::records`]).
 pub const SET: u32 = 0x9150_1997;
 /// Wardrobe tag key whose items are decoration names (`decorationpresets`).
 pub const TAG: u32 = 0xd9f1_087b;
@@ -94,9 +109,9 @@ pub const TAG: u32 = 0xd9f1_087b;
 /// them when no part has that item category.
 pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4492_5bfd, "body lower"), (0x378a_d10c, "head")];
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 12;
+pub const BAKE_RULE: u32 = 13;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -131,6 +146,10 @@ pub struct Layer {
     /// places its layers (see the module notes).
     #[serde(default = "identity")]
     pub zone: [[f32; 3]; 3],
+    /// The record's UV set (+12, the same for all its layers); see the
+    /// module notes.
+    #[serde(default)]
+    pub record_uv: u32,
 }
 
 fn identity() -> [[f32; 3]; 3] {
@@ -142,6 +161,10 @@ pub struct Decoration {
     pub name: u32,
     pub category: u32,
     pub layers: Vec<Layer>,
+    /// The projection mesh the game draws the record's bake on
+    /// (`50c3948e`: a drawable's [`crate::meta7a::asset_id`]); 0 for none.
+    #[serde(default)]
+    pub projection: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -210,6 +233,7 @@ fn read_layer(p: &Pso, o: usize, m: &impl Fn(u32) -> Option<usize>) -> Option<La
         uv: std::array::from_fn(|i| std::array::from_fn(|k| f32at(d, uv + 16 * i + 4 * k))),
         p3: p3.map_or([[0.0; 4]; 3], |p| std::array::from_fn(|i| std::array::from_fn(|k| f32at(d, p + 16 * i + 4 * k)))),
         zone: identity(),
+        record_uv: 0,
     })
 }
 
@@ -221,6 +245,7 @@ impl Catalogue {
         let lsize = p.structs.get(&LAYER)?.size as usize;
         let (name, cat, layers) = (rm(0xacec_22be)?, rm(0xb536_67be)?, rm(0xef88_8d7e)?);
         let zone = rm(0x6e82_49bf);
+        let (uv_set, projection) = (rm(0x8765_2efd), rm(0x50c3_948e));
         let d = &p.res.sys;
         let decorations: Vec<Decoration> = p
             .meta()
@@ -228,8 +253,9 @@ impl Catalogue {
             .into_iter()
             .map(|o| {
                 let z = zone.map_or_else(identity, |z| std::array::from_fn(|i| std::array::from_fn(|k| f32at(d, o + z + 16 * i + 4 * k))));
-                let ls = array(p, o + layers).map(|(n, b)| (0..n).filter_map(|i| read_layer(p, b + i * lsize, &lm)).map(|l| Layer { zone: z, ..l }).collect()).unwrap_or_default();
-                Decoration { name: le32(d, o + name), category: le32(d, o + cat), layers: ls }
+                let record_uv = uv_set.map_or(0, |x| le32(d, o + x));
+                let ls = array(p, o + layers).map(|(n, b)| (0..n).filter_map(|i| read_layer(p, b + i * lsize, &lm)).map(|l| Layer { zone: z, record_uv, ..l }).collect()).unwrap_or_default();
+                Decoration { name: le32(d, o + name), category: le32(d, o + cat), layers: ls, projection: projection.map_or(0, |x| le64(d, o + x)) }
             })
             .collect();
         let sets = match (member(p, SET, 0xacec_22be), member(p, SET, 0x24b9_ad8a)) {
@@ -251,19 +277,15 @@ impl Catalogue {
     }
 
     /// The records a wardrobe decoration name stands for: the record of that
-    /// name, else the body records of the set of that name ([`SET`]).
-    ///
-    /// A set's head records are left out: most of their layers (55 of 69)
-    /// repeat a layer of the set's body record with the same texture and
-    /// matrix, so they continue a design placed in body space (a neck
-    /// piece) onto the head mesh. Where that space falls on the head is not
-    /// known: placed in the head's own UV they cover the face.
+    /// name, else the records of the set of that name ([`SET`]). A set's
+    /// head records mostly continue a design of its body record onto the
+    /// neck, on the head projection mesh's third and fourth UV sets (see the
+    /// module notes).
     pub fn records(&self, name: u32) -> Vec<&Decoration> {
         if let Some(d) = self.get(name) {
             return vec![d];
         }
-        let body = |d: &&Decoration| skin_slot(d.category) != Some("head");
-        self.by_set.get(&name).map(|&i| self.sets[i].1.iter().filter_map(|&n| self.get(n)).filter(body).collect()).unwrap_or_default()
+        self.by_set.get(&name).map(|&i| self.sets[i].1.iter().filter_map(|&n| self.get(n)).collect()).unwrap_or_default()
     }
 
     pub fn get(&self, name: u32) -> Option<&Decoration> {
@@ -1011,14 +1033,48 @@ pub fn bake(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], decal: &dyn F
     bake_capped(skin, layers, &[], decal, skin_tone, space)
 }
 
+/// A layer's UV per texel of a baked texture, from a projection mesh
+/// (see the module notes): each triangle drawn at its corners' UV in the
+/// record's set and carrying the layer's set. `None` where no triangle
+/// covers the texel.
+#[derive(Debug, Clone)]
+pub struct UvMap {
+    pub w: usize,
+    pub h: usize,
+    pub uv: Vec<Option<[f32; 2]>>,
+}
+
+impl UvMap {
+    /// `tris`: per corner (UV in the record's set, UV in the layer's set).
+    pub fn new(w: usize, h: usize, tris: &[[([f32; 2], [f32; 2]); 3]]) -> UvMap {
+        let mut uv = vec![None; w * h];
+        for t in tris {
+            let corners: [Corner; 3] = std::array::from_fn(|k| Corner { at: t[k].0, colours: [0; 8] });
+            raster(w, h, &corners, |i, b| {
+                uv[i] = Some(std::array::from_fn(|c| b[0] * t[0].1[c] + b[1] * t[1].1[c] + b[2] * t[2].1[c]));
+            });
+        }
+        UvMap { w, h, uv }
+    }
+}
+
 /// [`bake`] with a per-texel coverage cap for each layer (`caps[i]` for
 /// `layers[i]`, from [`region_cap`] at the skin's size; a missing entry or
 /// `None` is no cap).
 pub fn bake_capped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: &[Option<&[u8]>], decal: &dyn Fn(u64) -> Option<std::sync::Arc<Image>>, skin_tone: Option<u32>, space: Space) -> Skipped {
+    bake_mapped(skin, layers, caps, &[], decal, skin_tone, space)
+}
+
+/// [`bake_capped`] with a [`UvMap`] for some layers (`maps[i]` for
+/// `layers[i]`, at the skin's size): such a layer reads its UV from the map
+/// instead of the record's UV at the texel (still only inside the record's
+/// square).
+pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: &[Option<&[u8]>], maps: &[Option<&UvMap>], decal: &dyn Fn(u64) -> Option<std::sync::Arc<Image>>, skin_tone: Option<u32>, space: Space) -> Skipped {
     let mut skipped = Skipped::default();
     let (w, h) = (skin.w as usize, skin.h as usize);
     for (li, &(l, mask)) in layers.iter().enumerate() {
         let cap = caps.get(li).copied().flatten().filter(|c| c.len() == w * h);
+        let map = maps.get(li).copied().flatten().filter(|m| m.w == w && m.h == h);
         // a mask whose decal is missing leaves the layer whole
         let mask = mask.and_then(|m| Some((m, m.textures.first().and_then(|&x| decal(x))?)));
         let made;
@@ -1049,6 +1105,13 @@ pub fn bake_capped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
             for x in 0..w {
                 let (su, sv) = space.place((x as f32 + 0.5) / w as f32, v);
                 let Some((u, v)) = l.zone_uv(su, sv) else { continue };
+                let (u, v) = match map {
+                    Some(m) => match m.uv[y * w + x] {
+                        Some([mu, mv]) => (mu, mv),
+                        None => continue,
+                    },
+                    None => (u, v),
+                };
                 if !inside_clip(&l.clip, u, v) {
                     continue;
                 }
@@ -1092,7 +1155,7 @@ mod tests {
 
     fn layer() -> Layer {
         let none = [0.0, f32::MAX, f32::MAX, f32::MAX];
-        Layer { textures: vec![1], colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity() }
+        Layer { textures: vec![1], colours: [0, 0, 0], clip: [none; 4], flags: 0, opacity: 1.0, saturation: 1.0, mode: 0, uv: identity(), p3: [[0.0; 4]; 3], zone: identity(), record_uv: 0 }
     }
 
     fn corner(u: f32, v: f32, colours: [u8; 8]) -> Corner {
@@ -1101,14 +1164,47 @@ mod tests {
 
     #[test]
     fn a_set_name_stands_for_its_records() {
-        let rec = |name, category| Decoration { name, category, layers: vec![] };
+        let rec = |name, category| Decoration { name, category, layers: vec![], projection: 0 };
         let c = Catalogue { version: VERSION, source: String::new(), decorations: vec![rec(1, 0x3817_131d), rec(2, 0x378a_d10c), rec(3, 0x4492_5bfd)], skin_tones: vec![], sets: vec![(10, vec![1, 2, 99])], by_name: HashMap::new(), by_set: HashMap::new() }.indexed();
         assert_eq!(c.records(3).iter().map(|d| d.name).collect::<Vec<_>>(), vec![3]);
-        // a set gives its body members that are in the catalogue (not its head one)
-        assert_eq!(c.records(10).iter().map(|d| d.name).collect::<Vec<_>>(), vec![1]);
-        // a head record named directly still counts
+        // a set gives its members that are in the catalogue, the head one too
+        assert_eq!(c.records(10).iter().map(|d| d.name).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(c.records(2).iter().map(|d| d.name).collect::<Vec<_>>(), vec![2]);
         assert!(c.records(42).is_empty());
+    }
+
+    #[test]
+    fn a_uv_map_interpolates_the_layer_set_over_the_record_set() {
+        // one triangle over the lower-left half, carrying a shifted copy
+        let t = [([0.0, 0.0], [0.5, -0.5]), ([1.0, 0.0], [1.5, -0.5]), ([0.0, 1.0], [0.5, 0.5])];
+        let m = UvMap::new(4, 4, &[t]);
+        let at = |x: usize, y: usize| m.uv[y * 4 + x];
+        let [u, v] = at(0, 0).unwrap();
+        assert!((u - 0.625).abs() < 1e-5 && (v + 0.375).abs() < 1e-5);
+        assert!(at(3, 3).is_none());
+    }
+
+    #[test]
+    fn a_mapped_layer_reads_its_uv_from_the_map() {
+        // the decal is opaque red on its left half only
+        let mut rgba = vec![0u8; 2 * 4];
+        rgba[..4].copy_from_slice(&[255, 0, 0, 255]);
+        let red = std::sync::Arc::new(Image { w: 2, h: 1, rgba, srgb: true });
+        let decal = move |_: u64| Some(red.clone());
+        let l = layer();
+        let bake_with = |map: Option<&UvMap>| {
+            let mut skin = Image { w: 2, h: 1, rgba: vec![0, 0, 0, 255, 0, 0, 0, 255], srgb: true };
+            bake_mapped(&mut skin, &[(&l, None)], &[], &[map], &decal, None, Space::Part);
+            [skin.rgba[0], skin.rgba[4]]
+        };
+        // unmapped: the left texel is red, the right one not
+        assert_eq!(bake_with(None), [255, 0]);
+        // the map sends the left texel to the right of the decal and the
+        // right texel to its left; an unmapped texel takes nothing
+        let swap = UvMap { w: 2, h: 1, uv: vec![Some([0.75, 0.5]), Some([0.25, 0.5])] };
+        assert_eq!(bake_with(Some(&swap)), [0, 255]);
+        let none = UvMap { w: 2, h: 1, uv: vec![None, None] };
+        assert_eq!(bake_with(Some(&none)), [0, 0]);
     }
 
     #[test]
@@ -1408,6 +1504,8 @@ mod tests {
         sys.resize(lay_at + 320, 0);
         let put32 = |s: &mut Vec<u8>, o: usize, v: u32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
         put32(&mut sys, rec_at + 4, 0x6b3b_2e6f);
+        put32(&mut sys, rec_at + 12, 1);
+        sys[rec_at + 120..rec_at + 128].copy_from_slice(&0x76cb_2c61_018a_0468u64.to_le_bytes());
         put32(&mut sys, rec_at + 108, 0x3817_131d);
         put32(&mut sys, rec_at + 160, 1);
         // pointer to block 2, offset 0
@@ -1423,7 +1521,7 @@ mod tests {
         put32(&mut sys, lay_at + 220, 4);
         let m = |hash: u32, off: u32| Member { hash, off, ty: 0, sub: 0, reference: 0, extra: 0 };
         let mut structs = HashMap::new();
-        structs.insert(RECORD, StructDef { hash: RECORD, size: 224, members: vec![m(0xacec_22be, 4), m(0xb536_67be, 108), m(0xef88_8d7e, 160)] });
+        structs.insert(RECORD, StructDef { hash: RECORD, size: 224, members: vec![m(0xacec_22be, 4), m(0x8765_2efd, 12), m(0xb536_67be, 108), m(0x50c3_948e, 120), m(0xef88_8d7e, 160)] });
         structs.insert(LAYER, StructDef { hash: LAYER, size: 320, members: vec![m(0x5ada_ff50, 8), m(0x0d23_ee2d, 68), m(0x207e_ec03, 80), m(0x4b62_1302, 208), m(0xc88b_9e6d, 212), m(0x0d4d_d331, 216), m(0x8765_2efd, 220), m(0x8b42_4621, 224), m(0x6eea_8588, 144)] });
         let p = Pso { res: crate::resource::Resource { sys, gfx: Vec::new(), gfx_base: 0 }, structs, struct64: HashMap::new(), blocks: vec![(RECORD, 224, rec_at), (LAYER, 320, lay_at)], root: None };
         let c = Catalogue::from_pso(&p, "test").unwrap();
@@ -1432,7 +1530,8 @@ mod tests {
         let l = &d.layers[0];
         assert_eq!(l.textures, vec![0x0742_adfc_36b5_6660]);
         assert_eq!(l.colours, [0xff11_2233, 0, 0]);
-        assert_eq!((l.opacity, l.mode), (0.75, 4));
+        assert_eq!((l.opacity, l.mode, l.record_uv), (0.75, 4, 1));
+        assert_eq!(d.projection, 0x76cb_2c61_018a_0468);
         assert_eq!(l.uv[2], [0.25, 0.5, 1.0]);
         assert_eq!(l.p3[0], [0.0, 0.0, 0.0, 0.5]);
         assert!(l.is_makeup());
