@@ -2,7 +2,7 @@
 //! XML-like document in binary form (struct `20151ceade396fe2`). They are
 //! the data side of the scripts (wanted-level and law tuning, positions and
 //! headings, persistent characters, item sets …); the compiled script code
-//! itself is not in readable form in the install.
+//! itself is read by `scriptcode`.
 //!
 //! Layout (field names are hashes; the ones here were named by their use):
 //!

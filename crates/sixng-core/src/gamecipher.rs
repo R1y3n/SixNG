@@ -5,7 +5,7 @@
 //! provided; every other import leads to a trap.
 //!
 //! Windows x64 with AVX2 only, and only for the game build whose routine
-//! addresses are listed below.
+//! addresses are listed below (`gameexe` checks the build).
 use crate::rpf9toc::ArchiveCipher;
 use anyhow::Result;
 use std::path::Path;
@@ -29,13 +29,11 @@ mod imp {
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod imp {
     use super::*;
-    use anyhow::{anyhow, bail, ensure, Context};
+    use crate::gameexe::{u16le, u32le, u64le, Pe};
+    use anyhow::{anyhow, ensure, Context};
     use std::collections::HashMap;
     use std::ffi::c_void;
 
-    /// The build the addresses below belong to (PE header time stamp and image size).
-    const BUILD_STAMP: u32 = 0x6af7_83d4;
-    const BUILD_IMAGE_SIZE: u32 = 0x0b06_d000;
     /// Every routine returns this on success.
     const OK: u32 = 0x24a1_87b9;
     /// Key list: KEY_COUNT x { u64 (id << 32 | flag << 24), u64 address, u64 length }.
@@ -125,54 +123,6 @@ mod imp {
     type StreamSetIv = unsafe extern "win64" fn(usize, *const u8, usize) -> u32;
     type Decrypt = unsafe extern "win64" fn(usize, *const u8, usize, *mut u8) -> u32;
 
-    fn u16le(b: &[u8], o: usize) -> Option<usize> {
-        Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as usize)
-    }
-    fn u32le(b: &[u8], o: usize) -> Option<usize> {
-        Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize)
-    }
-    fn u64le(b: &[u8], o: usize) -> Option<u64> {
-        Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
-    }
-
-    struct Pe<'a> {
-        file: &'a [u8],
-        opt: usize,
-        image_base: u64,
-        image_size: usize,
-        stamp: u32,
-        /// (virtual address, virtual size, file offset, file size)
-        sections: Vec<(usize, usize, usize, usize)>,
-    }
-
-    impl<'a> Pe<'a> {
-        fn parse(file: &'a [u8]) -> Option<Pe<'a>> {
-            let pe = u32le(file, 0x3c)?;
-            if file.get(..2)? != b"MZ" || file.get(pe..pe + 4)? != b"PE\0\0" || u16le(file, pe + 4)? != 0x8664 {
-                return None;
-            }
-            let opt = pe + 24;
-            if u16le(file, opt)? != 0x20b {
-                return None;
-            }
-            let table = opt + u16le(file, pe + 20)?;
-            let sections = (0..u16le(file, pe + 6)?)
-                .map(|i| {
-                    let o = table + i * 40;
-                    Some((u32le(file, o + 12)?, u32le(file, o + 8)?, u32le(file, o + 20)?, u32le(file, o + 16)?))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some(Pe { file, opt, image_base: u64le(file, opt + 24)?, image_size: u32le(file, opt + 56)?, stamp: u32le(file, pe + 8)? as u32, sections })
-        }
-        /// File offset of a relative virtual address.
-        fn off(&self, rva: usize) -> Option<usize> {
-            self.sections.iter().find(|s| s.0 <= rva && rva < s.0 + s.3).map(|s| s.2 + rva - s.0)
-        }
-        fn dir(&self, i: usize) -> Option<(usize, usize)> {
-            Some((u32le(self.file, self.opt + 112 + i * 8)?, u32le(self.file, self.opt + 116 + i * 8)?))
-        }
-    }
-
     pub struct GameCipher {
         base: *mut u8,
         size: usize,
@@ -192,34 +142,9 @@ mod imp {
         }
     }
 
-    /// Whether the file at `path` is the supported game executable, judged by
-    /// its header alone.
-    fn is_supported_build(path: &Path) -> bool {
-        use std::io::Read;
-        let mut head = vec![0u8; 0x1000];
-        let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else { return false };
-        head.truncate(n);
-        // Sections may lie past the first page; only the fixed fields are needed.
-        let Some(pe) = u32le(&head, 0x3c) else { return false };
-        head.get(pe..pe + 4) == Some(b"PE\0\0") && u32le(&head, pe + 8) == Some(BUILD_STAMP as usize) && u32le(&head, pe + 24 + 56) == Some(BUILD_IMAGE_SIZE as usize)
-    }
-
     pub fn open(game: &Path) -> Result<Box<dyn ArchiveCipher>> {
-        let mut exes: Vec<_> = std::fs::read_dir(game)
-            .with_context(|| format!("read {}", game.display()))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
-            .collect();
-        exes.sort();
-        let Some(exe) = exes.iter().find(|p| is_supported_build(p)) else {
-            bail!(
-                "no supported game executable in {}: this version of SixNG works with one game build only (found {} .exe file(s), none of that build)",
-                game.display(),
-                exes.len()
-            );
-        };
-        Ok(Box::new(GameCipher::load(exe)?))
+        let exe = crate::gameexe::find(game)?;
+        Ok(Box::new(GameCipher::load(&exe)?))
     }
 
     impl GameCipher {
@@ -228,7 +153,7 @@ mod imp {
             let file = std::fs::read(exe).with_context(|| format!("read {}", exe.display()))?;
             let pe = Pe::parse(&file).ok_or_else(|| anyhow!("{}: not a 64-bit Windows executable", exe.display()))?;
             ensure!(
-                pe.stamp == BUILD_STAMP && pe.image_size == BUILD_IMAGE_SIZE as usize,
+                pe.is_supported_build(),
                 "{}: a different game build than the one this version of SixNG supports",
                 exe.display()
             );
