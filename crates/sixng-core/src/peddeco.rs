@@ -79,10 +79,22 @@
 //! (streams 3, 4, 14, 15, 16, 17). The head's projection mesh has the
 //! head's UV0 as its first set; its third and fourth sets continue the
 //! upper body projection mesh's across the neck seam (the same values at
-//! the seam), so a head layer on set 3 lands on the back of the neck. A
-//! head record's layers on another set than the record's are therefore
-//! placed through the projection mesh ([`UvMap`]); the body keeps the rule
-//! above.
+//! the seam), so a head layer on set 3 lands on the back of the neck.
+//!
+//! Only male projection meshes ship (head, upper body, legs); a record's
+//! second name (`772977a7`, +128) names a mesh no archive holds, so every
+//! ped bakes on the male ones. Their first two sets are the ped's own UV0
+//! and UV1 layouts for both sexes (the upper body's set 1 covers the same
+//! texels as a female body's UV1, overlap 0.999). So a head record (set 0)
+//! and an upper body record (set 1) are baked in the part's own layout
+//! ([`LayerUv`]): at a texel, the record's UV is that layout's UV times
+//! the record matrix, and a layer on another set takes that set from the
+//! projection mesh ([`UvMap`]). On the upper body this replaces the
+//! `(2u, v)` rule below, which approximated the fifth set (two units wide).
+//! Records that name no projection mesh (most record-`Uv`-2 records, which
+//! zoom into one region) are baked on the ped's own mesh and keep the rules
+//! below. The legs keep them too: their projection mesh's sets match the
+//! female legs' UVs only in part.
 //!
 //! Left out: mask decals on a layer with no ink, which the game colours at
 //! run time.
@@ -111,7 +123,7 @@ pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4
 
 const VERSION: u32 = 7;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 13;
+pub const BAKE_RULE: u32 = 14;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -1065,16 +1077,35 @@ pub fn bake_capped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
     bake_mapped(skin, layers, caps, &[], decal, skin_tone, space)
 }
 
-/// [`bake_capped`] with a [`UvMap`] for some layers (`maps[i]` for
-/// `layers[i]`, at the skin's size): such a layer reads its UV from the map
-/// instead of the record's UV at the texel (still only inside the record's
-/// square).
-pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: &[Option<&[u8]>], maps: &[Option<&UvMap>], decal: &dyn Fn(u64) -> Option<std::sync::Arc<Image>>, skin_tone: Option<u32>, space: Space) -> Skipped {
+/// Where a layer's UV comes from at a texel of the baked texture.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum LayerUv<'a> {
+    /// The texel placed in the bake's [`Space`], times the record matrix.
+    #[default]
+    Space,
+    /// The texture's own layout times the record matrix (a record baked on
+    /// its projection mesh, layer on the record's set).
+    Own,
+    /// The texture's own layout times the record matrix only decides
+    /// whether the texel is in the record's square; the UV is the map's (a
+    /// layer on another set than its record's). Must be at the skin's size.
+    Map(&'a UvMap),
+}
+
+/// [`bake_capped`] with each layer's UV source (`uvs[i]` for `layers[i]`;
+/// a missing entry is [`LayerUv::Space`]).
+pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: &[Option<&[u8]>], uvs: &[LayerUv], decal: &dyn Fn(u64) -> Option<std::sync::Arc<Image>>, skin_tone: Option<u32>, space: Space) -> Skipped {
     let mut skipped = Skipped::default();
     let (w, h) = (skin.w as usize, skin.h as usize);
     for (li, &(l, mask)) in layers.iter().enumerate() {
         let cap = caps.get(li).copied().flatten().filter(|c| c.len() == w * h);
-        let map = maps.get(li).copied().flatten().filter(|m| m.w == w && m.h == h);
+        let luv = uvs.get(li).copied().unwrap_or_default();
+        if let LayerUv::Map(m) = luv {
+            if m.w != w || m.h != h {
+                skipped.missing += 1;
+                continue;
+            }
+        }
         // a mask whose decal is missing leaves the layer whole
         let mask = mask.and_then(|m| Some((m, m.textures.first().and_then(|&x| decal(x))?)));
         let made;
@@ -1103,14 +1134,18 @@ pub fn bake_mapped(skin: &mut Image, layers: &[(&Layer, Option<&Layer>)], caps: 
         skin.rgba.par_chunks_mut(4 * w).enumerate().for_each(|(y, row)| {
             let v = (y as f32 + 0.5) / h as f32;
             for x in 0..w {
-                let (su, sv) = space.place((x as f32 + 0.5) / w as f32, v);
+                let tu = (x as f32 + 0.5) / w as f32;
+                let (su, sv) = match luv {
+                    LayerUv::Space => space.place(tu, v),
+                    _ => (tu, v),
+                };
                 let Some((u, v)) = l.zone_uv(su, sv) else { continue };
-                let (u, v) = match map {
-                    Some(m) => match m.uv[y * w + x] {
+                let (u, v) = match luv {
+                    LayerUv::Map(m) => match m.uv[y * w + x] {
                         Some([mu, mv]) => (mu, mv),
                         None => continue,
                     },
-                    None => (u, v),
+                    _ => (u, v),
                 };
                 if !inside_clip(&l.clip, u, v) {
                     continue;
@@ -1192,19 +1227,35 @@ mod tests {
         let red = std::sync::Arc::new(Image { w: 2, h: 1, rgba, srgb: true });
         let decal = move |_: u64| Some(red.clone());
         let l = layer();
-        let bake_with = |map: Option<&UvMap>| {
+        let bake_with = |luv: LayerUv, space: Space| {
             let mut skin = Image { w: 2, h: 1, rgba: vec![0, 0, 0, 255, 0, 0, 0, 255], srgb: true };
-            bake_mapped(&mut skin, &[(&l, None)], &[], &[map], &decal, None, Space::Part);
+            bake_mapped(&mut skin, &[(&l, None)], &[], &[luv], &decal, None, space);
             [skin.rgba[0], skin.rgba[4]]
         };
         // unmapped: the left texel is red, the right one not
-        assert_eq!(bake_with(None), [255, 0]);
+        assert_eq!(bake_with(LayerUv::Space, Space::Part), [255, 0]);
         // the map sends the left texel to the right of the decal and the
         // right texel to its left; an unmapped texel takes nothing
         let swap = UvMap { w: 2, h: 1, uv: vec![Some([0.75, 0.5]), Some([0.25, 0.5])] };
-        assert_eq!(bake_with(Some(&swap)), [0, 255]);
+        assert_eq!(bake_with(LayerUv::Map(&swap), Space::Part), [0, 255]);
         let none = UvMap { w: 2, h: 1, uv: vec![None, None] };
-        assert_eq!(bake_with(Some(&none)), [0, 0]);
+        assert_eq!(bake_with(LayerUv::Map(&none), Space::Part), [0, 0]);
+        // upper body space doubles u; the own layout does not. (Not a whole sheet, which is
+        // always in the part's own layout: v is scaled about the middle.)
+        let l2 = Layer { uv: [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, -0.5, 1.0]], ..layer() };
+        let bake2 = |luv: LayerUv| {
+            let mut skin = Image { w: 2, h: 1, rgba: vec![0, 0, 0, 255, 0, 0, 0, 255], srgb: true };
+            bake_mapped(&mut skin, &[(&l2, None)], &[], &[luv], &decal, None, Space::BodyUpper);
+            [skin.rgba[0], skin.rgba[4]]
+        };
+        // doubled, the left texel reads the decal half-way between its red
+        // and clear texels (filtered), not at the red one's centre
+        let doubled = bake2(LayerUv::Space);
+        assert!(doubled[0] > 0 && doubled[0] < 255 && doubled[1] == 0, "{doubled:?}");
+        assert_eq!(bake2(LayerUv::Own), [255, 0]);
+        // a map of another size leaves the layer out
+        let small = UvMap { w: 1, h: 1, uv: vec![Some([0.25, 0.5])] };
+        assert_eq!(bake_with(LayerUv::Map(&small), Space::Part), [0, 0]);
     }
 
     #[test]

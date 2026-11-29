@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// The vertex streams of the six UV sets, in set order.
 pub const UV_SLOTS: [u32; 6] = [3, 4, 14, 15, 16, 17];
 
+/// UVs at or below this mark a vertex outside a set: the upper body's
+/// sets 2 to 5 hold -20 to -21.1 at the vertices they leave out.
+pub const OUTSIDE: f32 = -10.0;
+
 /// Name suffix of the projection drawables.
 pub const SUFFIX: &str = "_tattooprojection";
 
@@ -49,12 +53,15 @@ impl Projection {
     }
 
     /// The triangles that have both sets, as (set `at`, set `carry`) per
-    /// corner: the input of [`crate::peddeco::UvMap::new`].
+    /// corner: the input of [`crate::peddeco::UvMap::new`]. A vertex outside
+    /// a set holds about -20 in it ([`OUTSIDE`]); triangles with such a
+    /// corner are left out.
     pub fn pairs(&self, at: usize, carry: usize) -> Vec<[([f32; 2], [f32; 2]); 3]> {
+        let inside = |p: [f32; 2]| (p[0] > OUTSIDE && p[1] > OUTSIDE).then_some(p);
         self.tris
             .iter()
             .filter_map(|t| {
-                let c: Vec<([f32; 2], [f32; 2])> = t.iter().filter_map(|k| Some((k.get(at).copied()??, k.get(carry).copied()??))).collect();
+                let c: Vec<([f32; 2], [f32; 2])> = t.iter().filter_map(|k| Some((inside(k.get(at).copied()??)?, inside(k.get(carry).copied()??)?))).collect();
                 (c.len() == 3).then(|| [c[0], c[1], c[2]])
             })
             .collect()
@@ -100,6 +107,9 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(t[0][1], ([1.0, 0.0], [0.6, 0.5]));
         assert!(p.pairs(0, 1).is_empty());
+        // a corner outside the carried set drops the triangle
+        let q = Projection { tris: vec![[c(Some([0.0, 0.0]), Some([-20.0, 0.5])), c(Some([1.0, 0.0]), Some([0.6, 0.5])), c(Some([0.0, 1.0]), Some([0.5, 0.6]))]] };
+        assert!(q.pairs(0, 3).is_empty());
     }
 
     #[test]

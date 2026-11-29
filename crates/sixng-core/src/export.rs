@@ -2149,17 +2149,23 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         crate::peddeco::masked(&d.layers).into_iter().map(move |(l, _)| r.map(|r| (r, l.mode)))
     }).collect();
     let capped = regions.iter().flatten().count();
-    // head layers on another UV set than their record's: placed through the
-    // record's projection mesh (peddeco module notes)
+    // records baked on their projection mesh (peddeco module notes): a head
+    // record on set 0 in the head's UV0, an upper body record on set 1 in
+    // the upper body's UV1; per layer (projection, record set, layer set)
     let projected: Vec<Option<(u64, usize, usize)>> = found
         .iter()
         .flat_map(|d| {
-            let head = crate::peddeco::skin_slot(d.category) == Some("head") && d.projection != 0;
-            crate::peddeco::masked(&d.layers).into_iter().map(move |(l, _)| (head && l.mode != l.record_uv && l.mode < 6 && l.record_uv < 6).then_some((d.projection, l.record_uv as usize, l.mode as usize)))
+            let set = match crate::peddeco::skin_slot(d.category) {
+                Some("head") => Some(0),
+                Some("body upper") => Some(1),
+                _ => None,
+            };
+            let on = d.projection != 0 && set.is_some();
+            crate::peddeco::masked(&d.layers).into_iter().map(move |(l, _)| (on && Some(l.record_uv) == set && l.mode < 6).then_some((d.projection, l.record_uv as usize, l.mode as usize)))
         })
         .collect();
     let projections: HashMap<u64, Option<Arc<crate::tattooproj::Projection>>> = projected.iter().flatten().map(|p| (p.0, crate::tattooproj::get(&root, p.0))).collect();
-    let unprojected = projected.iter().flatten().filter(|p| projections.get(&p.0).is_none_or(|m| m.is_none())).count();
+    let unprojected = projected.iter().flatten().filter(|p| p.1 != p.2 && projections.get(&p.0).is_none_or(|m| m.is_none())).count();
     // decal textures, decoded once per part
     let cache: Mutex<HashMap<u64, Option<Arc<crate::peddeco::Image>>>> = Mutex::new(HashMap::new());
     let decal = |h: u64| -> Option<Arc<crate::peddeco::Image>> {
@@ -2212,7 +2218,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         }
         if projected.iter().any(|p| p.is_some()) {
             rec["projected_layers"] = projected.iter().flatten().count().into();
-            rec["projection_rule"] = "a head layer on another UV set than its record's takes, at each texel, the layer's set of the record's projection mesh (a_head_base_mr1_cau_000_m_tattooprojection) where that mesh's record set (the head's UV0) is the texel; then the layer's clip, fold and matrix as usual".into();
+            rec["projection_rule"] = "a record that names a projection mesh (head: a_head_base_mr1_cau_000_m_tattooprojection on set 0, the head's UV0; upper body: hand_mr1_000_nude_full_tattooprojection on set 1, the upper body's UV1) is baked in that set's layout: the record UV is the texel's UV times the record matrix; a layer on the record's set reads it, a layer on another set takes that set of the projection mesh where the mesh's record set is the texel; then the layer's clip, fold and matrix as usual".into();
             if unprojected > 0 {
                 rec["projection_mesh_missing_layers"] = unprojected.into();
             }
@@ -2245,17 +2251,26 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
                     want.into_iter().map(|(r, m)| ((r, m), crate::peddeco::region_cap(skin.w as usize, skin.h as usize, &tris, r, m))).collect()
                 };
                 let per_layer: Vec<Option<&[u8]>> = regions.iter().map(|x| x.and_then(|k| caps.get(&k)).map(|v| v.as_slice())).collect();
+                // the texture's layout is the record set's: UV0 for a part
+                // in its own UV, UV1 for the upper body
+                let layout = if space == crate::peddeco::Space::BodyUpper { 1 } else { 0 };
+                let mine = |p: &(u64, usize, usize)| p.1 == layout;
                 let mut maps: HashMap<(u64, usize, usize), crate::peddeco::UvMap> = HashMap::new();
-                if space == crate::peddeco::Space::Part {
-                    for &(id, at, carry) in projected.iter().flatten() {
-                        let Some(Some(m)) = projections.get(&id) else { continue };
-                        maps.entry((id, at, carry)).or_insert_with(|| crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &m.pairs(at, carry)));
-                    }
+                for &(id, at, carry) in projected.iter().flatten().filter(|p| mine(p) && p.1 != p.2) {
+                    let Some(Some(m)) = projections.get(&id) else { continue };
+                    maps.entry((id, at, carry)).or_insert_with(|| crate::peddeco::UvMap::new(skin.w as usize, skin.h as usize, &m.pairs(at, carry)));
                 }
                 // a projected layer without its mesh is left out (an empty map)
                 let empty = crate::peddeco::UvMap { w: skin.w as usize, h: skin.h as usize, uv: vec![None; (skin.w * skin.h) as usize] };
-                let per_map: Vec<Option<&crate::peddeco::UvMap>> = projected.iter().map(|p| p.map(|k| maps.get(&k).unwrap_or(&empty))).collect();
-                let skipped = crate::peddeco::bake_mapped(&mut skin, &layers, &per_layer, &per_map, &decal, tone, space);
+                let per_uv: Vec<crate::peddeco::LayerUv> = projected
+                    .iter()
+                    .map(|p| match p {
+                        Some(k) if mine(k) && k.1 == k.2 => crate::peddeco::LayerUv::Own,
+                        Some(k) if mine(k) => crate::peddeco::LayerUv::Map(maps.get(k).unwrap_or(&empty)),
+                        _ => crate::peddeco::LayerUv::Space,
+                    })
+                    .collect();
+                let skipped = crate::peddeco::bake_mapped(&mut skin, &layers, &per_layer, &per_uv, &decal, tone, space);
                 texture::save_png(&out, &skin.rgba, skin.w, skin.h)?;
                 Ok(skipped)
             })()
