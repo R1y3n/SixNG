@@ -2257,14 +2257,14 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
     }).collect();
     let capped = regions.iter().flatten().count();
     // records baked on their projection mesh (peddeco module notes): a head
-    // record on set 0 in the head's UV0, an upper body record on set 1 in
-    // the upper body's UV1; per layer (projection, record set, layer set)
+    // record on set 0 in the head's UV0, an upper body or legs record on
+    // set 1 in the part's UV1; per layer (projection, record set, layer set)
     let projected: Vec<Option<(u64, usize, usize)>> = found
         .iter()
         .flat_map(|d| {
             let set = match crate::peddeco::skin_slot(d.category) {
                 Some("head") => Some(0),
-                Some("body upper") => Some(1),
+                Some("body upper") | Some("body lower") => Some(1),
                 _ => None,
             };
             let on = d.projection != 0 && set.is_some();
@@ -2294,6 +2294,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
     let tone = cat.skin_tone_word(if o.skin_tone == 0 { crate::peddeco::DEFAULT_SKIN_TONE } else { o.skin_tone });
     let key = [o.skin_tone].iter().chain(names).fold((0xcbf2_9ce4_8422_2325u64 ^ crate::peddeco::BAKE_RULE as u64).wrapping_mul(0x100_0000_01b3), |h, &n| (h ^ n as u64).wrapping_mul(0x100_0000_01b3));
     let body = found.iter().any(|d| crate::peddeco::is_body_upper(d.category));
+    let legs = found.iter().any(|d| crate::peddeco::skin_slot(d.category) == Some("body lower") && d.projection != 0);
     for (si, st) in shader_tex.iter_mut().enumerate() {
         let Some(base) = st.base.clone() else { continue };
         let src = dir.join(&base);
@@ -2303,8 +2304,17 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         // second set, which gives each side its own islands
         let tris = if body { triangles(si, 3) } else { Vec::new() };
         let corners: Vec<([f32; 2], [f32; 2])> = tris.iter().flatten().copied().collect();
-        let space = if body && crate::peddeco::is_split_layout(&corners) { crate::peddeco::Space::BodyUpper } else { crate::peddeco::Space::Part };
-        let out = src.with_file_name(format!("{stem}_deco{key:016x}{}.png", if space == crate::peddeco::Space::BodyUpper { "_uv1" } else { "" }));
+        // legs records on their projection mesh: bake into the layout of the
+        // part's second set (their record set) at the same width
+        let space = if body && crate::peddeco::is_split_layout(&corners) {
+            crate::peddeco::Space::BodyUpper
+        } else if legs && !triangles(si, 1).is_empty() {
+            crate::peddeco::Space::SecondSet
+        } else {
+            crate::peddeco::Space::Part
+        };
+        let second = space != crate::peddeco::Space::Part;
+        let out = src.with_file_name(format!("{stem}_deco{key:016x}{}.png", if second { "_uv1" } else { "" }));
         let mut rec = serde_json::json!({
             "names": names.iter().map(|n| format!("{n:08x}")).collect::<Vec<_>>(),
             "categories": found.iter().map(|d| format!("{:08x}", d.category)).collect::<Vec<_>>(),
@@ -2318,6 +2328,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
             "space": match space {
                 crate::peddeco::Space::Part => "part UV0",
                 crate::peddeco::Space::BodyUpper => "upper body space (2 u1, v1): the texture is laid out in TEXCOORD_1 (twice the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
+                crate::peddeco::Space::SecondSet => "part UV1: the texture is laid out in TEXCOORD_1 (the plain texture's width), and the material reads it there; gutters take the nearest covered texel's skin",
             },
         });
         if capped > 0 {
@@ -2325,7 +2336,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         }
         if projected.iter().any(|p| p.is_some()) {
             rec["projected_layers"] = projected.iter().flatten().count().into();
-            rec["projection_rule"] = "a record that names a projection mesh (head: a_head_base_mr1_cau_000_m_tattooprojection on set 0, the head's UV0; upper body: hand_mr1_000_nude_full_tattooprojection on set 1, the upper body's UV1) is baked in that set's layout: the record UV is the texel's UV times the record matrix; a layer on the record's set reads it, a layer on another set takes that set of the projection mesh where the mesh's record set is the texel; then the layer's clip, fold and matrix as usual".into();
+            rec["projection_rule"] = "a record that names a projection mesh (head: a_head_base_mr1_cau_000_m_tattooprojection on set 0, the head's UV0; upper body: hand_mr1_000_nude_full_tattooprojection on set 1, the upper body's UV1; legs: feet_mr1_000_nude_full_tattooprojection on set 1, the legs' UV1) is baked in that set's layout: the record UV is the texel's UV times the record matrix; a layer on the record's set reads it, a layer on another set takes that set of the projection mesh where the mesh's record set is the texel; then the layer's clip, fold and matrix as usual".into();
             if unprojected > 0 {
                 rec["projection_mesh_missing_layers"] = unprojected.into();
             }
@@ -2347,20 +2358,22 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
                 let img = image::open(&src)?.to_rgba8();
                 let (w, h) = img.dimensions();
                 let mut skin = crate::peddeco::Image { w, h, rgba: img.into_raw(), srgb: true };
-                if space == crate::peddeco::Space::BodyUpper {
-                    skin = crate::peddeco::uv_layout(&skin, &triangles(si, 1));
+                match space {
+                    crate::peddeco::Space::BodyUpper => skin = crate::peddeco::uv_layout(&skin, &triangles(si, 1)),
+                    crate::peddeco::Space::SecondSet => skin = crate::peddeco::uv_layout_wide(&skin, &triangles(si, 1), 1),
+                    crate::peddeco::Space::Part => {}
                 }
                 let caps: std::collections::HashMap<(crate::peddeco::Region, u32), Vec<u8>> = if capped == 0 {
                     std::collections::HashMap::new()
                 } else {
-                    let tris = region_corners(si, if space == crate::peddeco::Space::BodyUpper { 1 } else { 0 });
+                    let tris = region_corners(si, if second { 1 } else { 0 });
                     let want: std::collections::BTreeSet<(crate::peddeco::Region, u32)> = regions.iter().flatten().copied().collect();
                     want.into_iter().map(|(r, m)| ((r, m), crate::peddeco::region_cap(skin.w as usize, skin.h as usize, &tris, r, m))).collect()
                 };
                 let per_layer: Vec<Option<&[u8]>> = regions.iter().map(|x| x.and_then(|k| caps.get(&k)).map(|v| v.as_slice())).collect();
                 // the texture's layout is the record set's: UV0 for a part
-                // in its own UV, UV1 for the upper body
-                let layout = if space == crate::peddeco::Space::BodyUpper { 1 } else { 0 };
+                // in its own UV, UV1 for the upper body and the legs
+                let layout = if second { 1 } else { 0 };
                 let mine = |p: &(u64, usize, usize)| p.1 == layout;
                 let mut maps: HashMap<(u64, usize, usize), crate::peddeco::UvMap> = HashMap::new();
                 for &(id, at, carry) in projected.iter().flatten().filter(|p| mine(p) && p.1 != p.2) {
@@ -2402,7 +2415,7 @@ fn bake_decorations(a: &ArchiveInfo, shader_tex: &mut [ShaderTextures], names: &
         if done {
             st.base = Some(format!("{}{}", base.strip_suffix(&format!("{stem}.png")).unwrap_or(""), out.file_name().unwrap().to_string_lossy()));
             rec["png"] = rel(&o.out, &out).into();
-            if space == crate::peddeco::Space::BodyUpper {
+            if second {
                 st.base_uv = 1;
             }
         }

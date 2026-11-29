@@ -66,7 +66,7 @@
 //! width by side, only marks a mesh as an upper body ([`is_split_layout`]).
 //! The upper body is therefore baked into a texture laid out in its second
 //! UV set ([`uv_layout`]), which the part's material then reads through
-//! that set. The legs are not mirrored and keep their UV0.
+//! that set. The legs are not mirrored and keep their UV0 under these rules.
 //!
 //! UV sets: the record (+12) and each layer (`87652efd`) name a UV set,
 //! 0..5. The bake mesh shader reads the mesh's UV set of the record for the
@@ -85,16 +85,19 @@
 //! second name (`772977a7`, +128) names a mesh no archive holds, so every
 //! ped bakes on the male ones. Their first two sets are the ped's own UV0
 //! and UV1 layouts for both sexes (the upper body's set 1 covers the same
-//! texels as a female body's UV1, overlap 0.999). So a head record (set 0)
-//! and an upper body record (set 1) are baked in the part's own layout
-//! ([`LayerUv`]): at a texel, the record's UV is that layout's UV times
-//! the record matrix, and a layer on another set takes that set from the
-//! projection mesh ([`UvMap`]). On the upper body this replaces the
-//! `(2u, v)` rule below, which approximated the fifth set (two units wide).
+//! texels as a female body's UV1, overlap 0.999; the legs' sets 0 and 1
+//! those of a female legs mesh's UV0 and UV1, 0.998 and 0.999). So a head
+//! record (set 0) is baked in the head's UV0, and an upper body or legs
+//! record (set 1, every legs record) in the part's UV1 ([`LayerUv`],
+//! [`Space::SecondSet`] for the legs): at a texel, the record's UV is that
+//! layout's UV times the record matrix, and a layer on another set takes
+//! that set from the projection mesh ([`UvMap`]). On the upper body this
+//! replaces the `(2u, v)` rule below, which approximated the fifth set (two
+//! units wide); on the legs it replaces UV0 times the record matrix for
+//! every layer, which put layers on sets 2, 4 and 5 off the legs.
 //! Records that name no projection mesh (most record-`Uv`-2 records, which
 //! zoom into one region) are baked on the ped's own mesh and keep the rules
-//! below. The legs keep them too: their projection mesh's sets match the
-//! female legs' UVs only in part.
+//! below.
 //!
 //! Left out: mask decals on a layer with no ink, which the game colours at
 //! run time.
@@ -123,7 +126,7 @@ pub const SKIN_CATEGORIES: [(u32, &str); 3] = [(0x3817_131d, "body upper"), (0x4
 
 const VERSION: u32 = 7;
 /// Changes when the bake rule changes, so baked textures are made again.
-pub const BAKE_RULE: u32 = 14;
+pub const BAKE_RULE: u32 = 15;
 /// The skin tone record struct (`data.rpf`): a name, a linear colour.
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 /// Wardrobe tag key whose item names the skin tone (a skin-tone item, or
@@ -413,12 +416,16 @@ pub enum Space {
     /// The upper body, baked into a texture laid out in its second UV set:
     /// placed at `(2u, v)`.
     BodyUpper,
+    /// A part baked into a texture laid out in its second UV set at its own
+    /// width (the legs, for a record on their projection mesh): placed at
+    /// `(u, v)`.
+    SecondSet,
 }
 
 impl Space {
     pub fn place(self, u: f32, v: f32) -> (f32, f32) {
         match self {
-            Space::Part => (u, v),
+            Space::Part | Space::SecondSet => (u, v),
             Space::BodyUpper => (2.0 * u, v),
         }
     }
@@ -456,12 +463,19 @@ pub fn is_split_layout(uv: &[([f32; 2], [f32; 2])]) -> bool {
 /// covered one, so filtering at an island's edge reads the same skin;
 /// with no triangles at all, the half-width rule (`u0 = fract(2 u)`).
 pub fn uv_layout(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]]) -> Image {
-    let (w, h) = (base.w as usize * 2, base.h as usize);
+    uv_layout_wide(base, tris, 2)
+}
+
+/// [`uv_layout`] at `k` times the width of `base` (1 for
+/// [`Space::SecondSet`]); with no triangles, `u0 = fract(k u)`.
+pub fn uv_layout_wide(base: &Image, tris: &[[([f32; 2], [f32; 2]); 3]], k: usize) -> Image {
+    let k = k.max(1);
+    let (w, h) = (base.w as usize * k, base.h as usize);
     let mut uv0: Vec<[f32; 2]> = (0..w * h)
         .map(|i| {
             let (x, y) = (i % w, i / w);
             let u = (x as f32 + 0.5) / w as f32;
-            [(2.0 * u).fract(), (y as f32 + 0.5) / h as f32]
+            [(k as f32 * u).fract(), (y as f32 + 0.5) / h as f32]
         })
         .collect();
     let mut covered = vec![false; w * h];
@@ -1709,5 +1723,19 @@ mod tests {
         // the island and every gutter texel right of it are blue; the
         // half-width rule would have read red at u 0.5..0.75
         assert!(t.rgba.chunks(4).all(|p| p[0] == 0 && p[2] == 255), "{:?}", t.rgba);
+    }
+    #[test]
+    fn a_second_set_layout_keeps_the_base_width() {
+        // base: red at u0 < 0.5, blue above; the layout swaps the halves
+        // (layout u = 1 - u0), as a second set that is not UV0 would
+        let base = Image { w: 2, h: 1, rgba: vec![255, 0, 0, 255, 0, 0, 255, 255], srgb: true };
+        let c = |u0: f32, v: f32| ([u0, v], [1.0 - u0, v]);
+        let quad = [[c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0)], [c(0.0, 0.0), c(1.0, 1.0), c(0.0, 1.0)]];
+        let t = uv_layout_wide(&base, &quad, 1);
+        assert_eq!((t.w, t.h), (2, 1));
+        assert_eq!(t.rgba.chunks(4).map(|p| p[0]).collect::<Vec<_>>(), [0, 255]);
+        // no triangles: read in place
+        assert_eq!(uv_layout_wide(&base, &[], 1).rgba, base.rgba);
+        assert_eq!(Space::SecondSet.place(0.75, 0.5), (0.75, 0.5));
     }
 }

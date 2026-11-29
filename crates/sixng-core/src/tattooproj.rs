@@ -1,8 +1,9 @@
 //! Tattoo projection meshes: the drawables the game draws a decoration
 //! record's bake on (named by the record, see [`crate::peddeco`]), such as
-//! `a_head_base_mr1_cau_000_m_tattooprojection` and
-//! `hand_mr1_000_nude_full_tattooprojection` in packs.rpf. They have six UV
-//! sets where ped parts have four.
+//! `a_head_base_mr1_cau_000_m_tattooprojection`,
+//! `hand_mr1_000_nude_full_tattooprojection` (the upper body) and
+//! `feet_mr1_000_nude_full_tattooprojection` (the legs) in packs.rpf. They
+//! have six UV sets where ped parts have four.
 
 use crate::resource::Resource;
 use std::collections::HashMap;
@@ -13,8 +14,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const UV_SLOTS: [u32; 6] = [3, 4, 14, 15, 16, 17];
 
 /// UVs at or below this mark a vertex outside a set: the upper body's
-/// sets 2 to 5 hold -20 to -21.1 at the vertices they leave out.
-pub const OUTSIDE: f32 = -10.0;
+/// sets 2 to 5 hold -20 to -21.1 at the vertices they leave out, the legs'
+/// sets 3 to 5 hold u -4.85 to -4.99 at the soles (783 vertices, v 0.95 to
+/// 0.98). No vertex of the three meshes is inside a set below u or v -1.
+pub const OUTSIDE: f32 = -4.5;
 
 /// Name suffix of the projection drawables.
 pub const SUFFIX: &str = "_tattooprojection";
@@ -110,6 +113,9 @@ mod tests {
         // a corner outside the carried set drops the triangle
         let q = Projection { tris: vec![[c(Some([0.0, 0.0]), Some([-20.0, 0.5])), c(Some([1.0, 0.0]), Some([0.6, 0.5])), c(Some([0.0, 1.0]), Some([0.5, 0.6]))]] };
         assert!(q.pairs(0, 3).is_empty());
+        // the legs' marker at the soles
+        let q = Projection { tris: vec![[c(Some([0.0, 0.0]), Some([-4.9, 0.96])), c(Some([1.0, 0.0]), Some([0.6, 0.5])), c(Some([0.0, 1.0]), Some([0.5, 0.6]))]] };
+        assert!(q.pairs(0, 3).is_empty());
     }
 
     #[test]
@@ -117,5 +123,6 @@ mod tests {
         // the ids decoration records carry for the head and upper body
         assert_eq!(crate::meta7a::asset_id("a_head_base_mr1_cau_000_m_tattooprojection"), 0x76cb_2c61_018a_0468);
         assert_eq!(crate::meta7a::asset_id("hand_mr1_000_nude_full_tattooprojection"), 0x72c4_8ac3_58ff_ca2a);
+        assert_eq!(crate::meta7a::asset_id("feet_mr1_000_nude_full_tattooprojection"), 0xb3cb_4058_a670_8dab);
     }
 }
