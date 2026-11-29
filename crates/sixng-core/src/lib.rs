@@ -6,6 +6,7 @@ pub mod cutscene;
 pub mod audio;
 pub mod audiometa;
 pub mod dialogue;
+pub mod scriptcode;
 pub mod scriptdoc;
 pub mod wardrobe;
 pub mod bounds;
