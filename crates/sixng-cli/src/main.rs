@@ -13,7 +13,6 @@ use std::time::Instant;
 mod bench;
 mod dialogue_links;
 mod scene_dialogue;
-mod script_code;
 
 #[derive(Parser)]
 #[command(name = "sixng", version, about = "GTA VI (RPF9 / Xbox Series) asset extractor")]
@@ -189,23 +188,6 @@ enum Cmd {
     /// Extract the files the carving index cannot read (a few hundred metadata files), using the table of contents: <out>/toc_files/<archive>[@offset]/<offset>.<ext> + index.jsonl. Each file is checked against its zlib checksums and the size in the table. Same requirements as `toc`. Without archives, all of them.
     TocExtract {
         archives: Vec<String>,
-        /// Output directory.
-        #[arg(long, short)]
-        out: PathBuf,
-    },
-    /// Compiled scripts (story000_script.rpf, script.rpf): <out>/script_code/index.jsonl lists every script (functions, instructions, calls into the game executable, modules). `--script` also disassembles those scripts to <id>.txt, `--find` searches the constants in the code. Same requirements as `toc`.
-    ScriptCode {
-        /// Archives to read (default: the two script archives).
-        archives: Vec<String>,
-        /// Script id(s) to disassemble, in hex.
-        #[arg(long, value_delimiter = ',')]
-        script: Vec<String>,
-        /// Disassemble every script (more than a gigabyte of text).
-        #[arg(long)]
-        all: bool,
-        /// Constant(s) to look for, in hex: <out>/script_code/find.jsonl.
-        #[arg(long, value_delimiter = ',')]
-        find: Vec<String>,
         /// Output directory.
         #[arg(long, short)]
         out: PathBuf,
@@ -1439,40 +1421,6 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             pr("toc-extract", list.len() as u64, list.len() as u64);
             out.print(&json!({"ok": failed == 0, "files": total - failed, "failed": failed, "seconds": t.elapsed().as_secs_f64(), "archives": res}));
-        }
-        Cmd::ScriptCode { archives, script, all, find, out: po } => {
-            let hex = |v: &[String]| -> Result<std::collections::HashSet<u32>> {
-                v.iter().map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).map_err(|_| anyhow!("not a hex number: {x}"))).collect()
-            };
-            let (want, find) = (hex(script)?, hex(find)?);
-            let names = if archives.is_empty() { vec!["pack/story000/story000_script.rpf".to_string(), "script.rpf".to_string()] } else { archives.clone() };
-            let list = names.iter().map(|q| ws.resolve(q)).collect::<Result<Vec<_>>>()?;
-            let mut cipher = sixng_core::gamecipher::open(&game)?;
-            let t = Instant::now();
-            let mut errors = Vec::new();
-            let mut scripts = Vec::new();
-            for a in &list {
-                let mut f = std::fs::File::open(&a.path)?;
-                toc_walk(cipher.as_mut(), &mut f, 0, &mut |cipher, f, base, _, entries| {
-                    for e in entries.iter().filter(|e| e.resource.is_some_and(|r| r.1 == sixng_core::scriptcode::RESOURCE_TYPE)) {
-                        let src = if base == 0 { format!("{}@{:x}", a.id, e.offset) } else { format!("{}@{base:x}@{:x}", a.id, e.offset) };
-                        match sixng_core::rpf9toc::read_file(cipher, f, base, e).and_then(|(d, _)| sixng_core::scriptcode::Script::parse(&d)) {
-                            Ok(s) => scripts.push((src, s)),
-                            Err(err) => errors.push(json!({"file": src, "error": format!("{err:#}")})),
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-            let missing: Vec<_> = want.iter().filter(|&&i| !scripts.iter().any(|(_, s)| s.id == i)).map(|i| format!("{i:08x}")).collect();
-            if !missing.is_empty() {
-                bail!("no such script: {}", missing.join(", "));
-            }
-            let dir = po.join("script_code");
-            std::fs::create_dir_all(&dir)?;
-            let r = script_code::write(&scripts, &dir, |id| *all || want.contains(&id), &find)?;
-            out.print(&json!({"ok": errors.is_empty() && r.undecoded == 0, "scripts": scripts.len(), "functions": r.functions, "instructions": r.instructions,
-                "undecoded": r.undecoded, "disassembled": r.written, "found": r.found, "errors": errors, "out": dir, "seconds": t.elapsed().as_secs_f64()}));
         }
         Cmd::List { archive, filter, ndjson, streams } => {
             let a = ws.resolve(archive)?;
