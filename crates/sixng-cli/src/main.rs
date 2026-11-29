@@ -1445,6 +1445,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 v.iter().map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).map_err(|_| anyhow!("not a hex number: {x}"))).collect()
             };
             let (want, find) = (hex(script)?, hex(find)?);
+            let encoding = sixng_core::scriptcode::Encoding::from_game(&game)?;
             let names = if archives.is_empty() { vec!["pack/story000/story000_script.rpf".to_string(), "script.rpf".to_string()] } else { archives.clone() };
             let list = names.iter().map(|q| ws.resolve(q)).collect::<Result<Vec<_>>>()?;
             let mut cipher = sixng_core::gamecipher::open(&game)?;
@@ -1456,7 +1457,7 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
                 toc_walk(cipher.as_mut(), &mut f, 0, &mut |cipher, f, base, _, entries| {
                     for e in entries.iter().filter(|e| e.resource.is_some_and(|r| r.1 == sixng_core::scriptcode::RESOURCE_TYPE)) {
                         let src = if base == 0 { format!("{}@{:x}", a.id, e.offset) } else { format!("{}@{base:x}@{:x}", a.id, e.offset) };
-                        match sixng_core::rpf9toc::read_file(cipher, f, base, e).and_then(|(d, _)| sixng_core::scriptcode::Script::parse(&d)) {
+                        match sixng_core::rpf9toc::read_file(cipher, f, base, e).and_then(|(d, _)| sixng_core::scriptcode::Script::parse(&d, &encoding)) {
                             Ok(s) => scripts.push((src, s)),
                             Err(err) => errors.push(json!({"file": src, "error": format!("{err:#}")})),
                         }
