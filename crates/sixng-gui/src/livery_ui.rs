@@ -100,7 +100,7 @@ fn export_glb(game: &str, work: &str, vehicle: &str, config: usize, livery: &Pat
         ped_tints: Default::default(),
         part_skins: Default::default(),
         part_decorations: Default::default(),
-        part_colours: Default::default(),
+        part_colours: Default::default(), part_presets: Default::default(), part_flat_colours: Default::default(),
         part_hidden: Default::default(),
         skin_tone: 0,
         part_layers: Default::default(),
