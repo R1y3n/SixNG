@@ -745,7 +745,7 @@ impl Atmosphere {
                 sampled_entry(4, cf),
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: cf,
+                    visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,

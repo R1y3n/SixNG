@@ -521,6 +521,13 @@ fn wgpu_options(no_vsync: bool, gpu: Option<String>) -> eframe::egui_wgpu::WgpuC
             // lighting tables, materials); ask for what the adapter has, up to 32
             d.required_limits.max_sampled_textures_per_shader_stage =
                 d.required_limits.max_sampled_textures_per_shader_stage.max(adapter.limits().max_sampled_textures_per_shader_stage.min(32));
+            // the atmosphere and scene shaders use storage buffers in compute and
+            // (on adapters that support it) fragment stages; request what the
+            // adapter offers so we don't trip wgpu validation on downlevel devices
+            d.required_limits.max_storage_buffers_per_shader_stage = d
+                .required_limits
+                .max_storage_buffers_per_shader_stage
+                .max(adapter.limits().max_storage_buffers_per_shader_stage.min(8));
             // smaller device-memory blocks: the 3D map frees and allocates
             // many buffers and textures of mixed sizes while it streams
             d.memory_hints = wgpu::MemoryHints::MemoryUsage;
