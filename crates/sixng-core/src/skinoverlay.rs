@@ -56,7 +56,11 @@ pub const SKIN_BASE: u32 = 0x2452_6cbf;
 /// Struct hash of the skin tone record (`8a7e7db827a7a4ef`).
 pub const SKIN_TONE: u32 = 0x27a7_a4ef;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+fn one_f32() -> f32 {
+    1.0
+}
 
 /// Default skin chromophore triple `[melanin, melanin_blend, hemoglobin]`
 /// (light-medium baseline when an outfit carries no `SKIN_TONE_TAG`).
@@ -83,9 +87,16 @@ pub struct OverlayLayer {
     pub scale: [f32; 2],
     pub offset: [f32; 2],
     pub rotation_deg: f32,
-    /// Mask erosion exponent (`18a74dd2.saturation` on modes 2..8; desaturation on mode 0).
+    /// Mask multiplier (`aa690696.saturation`, default `1.0`).
+    #[serde(default = "one_f32")]
+    pub mask_scale: f32,
+    /// Tile multiplier (`18a74dd2.saturation`, default `1.0`; desat on Mode 0).
+    #[serde(default = "one_f32")]
+    pub tile_scale: f32,
+    /// Legacy alias kept for JSON compatibility (`pow_exp` = `9a39b1a3`).
+    #[serde(default = "one_f32")]
     pub pow_exp: f32,
-    /// Linear weight bias / scale (`aa690696.8ee22d6b` / `9a39b1a3`).
+    /// Erosion/threshold bias & exponent (`aa690696.8ee22d6b` / `9a39b1a3`).
     pub w_bias: f32,
     pub w_scale: f32,
     /// Chromophore shifts `[Δmelanin (c4aa266e), Δmelanin_blend (a26a90a6), Δhemoglobin (ec8428de)]`.
@@ -260,23 +271,27 @@ impl Table {
                 let tile = mat.get("tile").map(tex_ref_hash).unwrap_or(0);
                 let normal = mat.get("ee3ef19c").map(tex_ref_hash).unwrap_or(0);
 
-                // Tile UV transform: 18a74dd2.upassengerNormals, falling back to aa690696 / 9b5a0392 when identity.
+                // Tile UV transform: 18a74dd2.upassengerNormals composed with 9b5a0392
+                // per-preset transform (falling back to aa690696 when mat is identity).
                 let (mut scale, mut offset, mut rotation_deg) = uv_xform(mat);
+                let (s3, o3, r3) = uv_xform(lref);
                 if is_identity_xform(scale, offset, rotation_deg) {
                     let (s2, o2, r2) = uv_xform(la);
                     if !is_identity_xform(s2, o2, r2) {
                         (scale, offset, rotation_deg) = (s2, o2, r2);
-                    } else {
-                        let (s3, o3, r3) = uv_xform(lref);
-                        if !is_identity_xform(s3, o3, r3) {
-                            (scale, offset, rotation_deg) = (s3, o3, r3);
-                        }
                     }
                 }
+                if !is_identity_xform(s3, o3, r3) {
+                    scale = [scale[0] * s3[0], scale[1] * s3[1]];
+                    offset = [offset[0] + o3[0], offset[1] + o3[1]];
+                    rotation_deg += r3;
+                }
 
-                let pow_exp = f32_field(mat, "saturation", 0x9b5a_2d4c, 1.0);
+                let mask_scale = f32_field(la, "saturation", 0x9b5a_2d4c, 1.0);
+                let tile_scale = f32_field(mat, "saturation", 0x9b5a_2d4c, 1.0);
                 let w_bias = f32_field(la, "8ee22d6b", 0x8ee2_2d6b, 0.0);
                 let w_scale = f32_field(la, "9a39b1a3", 0x9a39_b1a3, 1.0);
+                let pow_exp = w_scale;
                 let delta_chromo = [
                     f32_field(mat, "c4aa266e", 0xc4aa_266e, 0.0),
                     f32_field(mat, "a26a90a6", 0xa26a_90a6, 0.0),
@@ -284,7 +299,12 @@ impl Table {
                 ];
                 let normal_strength = f32_field(mat, "9c9664f5", 0x9c96_64f5, 0.0);
                 let use_gradient = bool_field(mat, "02e58abf", 0x02e5_8abf, false);
-                let tint = u32_field(mat, "tint", 0x0e01_f30c, 0);
+                let override_tint = bool_field(lref, "f60ed35e", 0xf60e_d35e, false);
+                let tint = if override_tint {
+                    u32_field(lref, "4ea8ce5c", 0x4ea8_ce5c, u32_field(mat, "tint", 0x0e01_f30c, 0))
+                } else {
+                    u32_field(mat, "tint", 0x0e01_f30c, 0)
+                };
                 let tint_amount = f32_field(mat, "tintAmount", 0x5c36_d2fa, 0.5);
                 let use_threshold = bool_field(la, "useThreshold", 0x76b1_a19d, false);
 
@@ -306,6 +326,8 @@ impl Table {
                     scale,
                     offset,
                     rotation_deg,
+                    mask_scale,
+                    tile_scale,
                     pow_exp,
                     w_bias,
                     w_scale,
@@ -601,12 +623,31 @@ fn tile_uv(uv2: [f32; 2], scale: [f32; 2], offset: [f32; 2], rotation_deg: f32) 
     [ru * scale[0] + offset[0], rv * scale[1] + offset[1]]
 }
 
-fn sat_div(num: f32, denom: f32) -> f32 {
-    if denom <= 1e-5 {
-        if num > 0.0 { 1.0 } else { 0.0 }
-    } else {
-        (num / denom).clamp(0.0, 1.0)
+/// Shape a sampled tile intensity `t` against `m` for Modes 5 & 6, matching
+/// `PS_DeferredPedTexturedNC` (`L1489-1505`, `L2826-2838`) without dividing by
+/// zero when `Mask == 1.0` or no mask is bound:
+/// - `use_threshold` with negative `w_bias`: pre-opacity threshold cut
+///   `sat(t * w_scale + w_bias)` (e.g. sparse freckles from Perlin noise).
+/// - Active erosion (`w_bias != 0` or `w_scale != 1`):
+///   `denom = sat(1 - (pow(m, w_scale) + w_bias))`, `sat(t / denom)` when
+///   `denom > 1e-4` else `t`.
+/// - Areola-style `layer_opacity` (`1b4c7b84 < 1.0` on Mode 5):
+///   `sat(t / layer_opacity)` so the radial nipple tile reaches full strength
+///   at the center while fading smoothly at the edge.
+/// - Default (`w_bias == 0`, `w_scale == 1`): `denom = 1.0`, returning `t`
+///   unchanged so `2/255` BC1 tile border noise stays invisible at `m == 1.0`.
+fn shape_tile_weight(l: &OverlayLayer, m: f32, t: f32, use_layer_opacity_denom: bool) -> f32 {
+    if l.use_threshold && l.w_bias < 0.0 {
+        return (t * l.w_scale + l.w_bias).clamp(0.0, 1.0);
     }
+    if l.w_bias.abs() > 1e-4 || (l.w_scale - 1.0).abs() > 1e-4 {
+        let denom = (1.0 - (m.powf(l.w_scale.max(0.01)) + l.w_bias)).clamp(0.0, 1.0);
+        return if denom > 1e-4 { (t / denom).clamp(0.0, 1.0) } else { t };
+    }
+    if use_layer_opacity_denom && l.layer_opacity > 1e-4 && l.layer_opacity < 0.999 {
+        return (t / l.layer_opacity).clamp(0.0, 1.0);
+    }
+    t
 }
 
 /// Deterministic 64-bit FNV-1a fingerprint of a list of overlay layers and the
@@ -619,6 +660,7 @@ pub fn fingerprint(layers: &[OverlayLayer], base_chromo: [f32; 3]) -> u64 {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
     };
+    mix(&VERSION.to_le_bytes());
     for c in base_chromo {
         mix(&c.to_bits().to_le_bytes());
     }
@@ -629,7 +671,11 @@ pub fn fingerprint(layers: &[OverlayLayer], base_chromo: [f32; 3]) -> u64 {
         mix(&l.normal.to_le_bytes());
         mix(&l.opacity.to_bits().to_le_bytes());
         mix(&l.layer_opacity.to_bits().to_le_bytes());
-        mix(&l.pow_exp.to_bits().to_le_bytes());
+        mix(&l.mask_scale.to_bits().to_le_bytes());
+        mix(&l.tile_scale.to_bits().to_le_bytes());
+        mix(&l.w_bias.to_bits().to_le_bytes());
+        mix(&l.w_scale.to_bits().to_le_bytes());
+        mix(&l.rotation_deg.to_bits().to_le_bytes());
         mix(&l.normal_strength.to_bits().to_le_bytes());
         mix(&l.tint.to_le_bytes());
         mix(&l.tint_amount.to_bits().to_le_bytes());
@@ -786,11 +832,12 @@ pub fn bake_rgba_with(
                     } else {
                         1.0
                     };
-                    if m_raw <= 1e-4 {
+                    let m = (m_raw * l.mask_scale).clamp(0.0, 1.0);
+                    if m <= 1e-4 {
                         continue;
                     }
                     let weight = if l.mode == 5 {
-                        let t_val = if l.tile != 0 {
+                        let t_raw = if l.tile != 0 {
                             match tex_cache.get(&l.tile).and_then(|o| o.as_ref()) {
                                 Some(t) => {
                                     let tuv = tile_uv(u2, l.scale, l.offset, l.rotation_deg);
@@ -801,16 +848,11 @@ pub fn bake_rgba_with(
                         } else {
                             1.0
                         };
-                        // When layer_opacity < 1 (e.g. areolae with 0.189/0.314 and
-                        // pow_exp 0.413/0.531), it scales the mask erosion threshold so
-                        // `t / (1 - (m * layer_opacity)^pow_exp)` yields a smooth radial
-                        // edge instead of a hard step at m = 1, while preserving full
-                        // chromophore strength at the center (`w = opacity * m * sat(t/denom)`).
-                        let m_erode = (m_raw * l.layer_opacity).clamp(0.0, 1.0);
-                        let denom = (1.0 - m_erode.powf(l.pow_exp.max(0.01))).clamp(0.0, 1.0);
-                        (l.w_scale * l.opacity * m_raw * sat_div(t_val, denom) + l.w_bias).clamp(0.0, 1.0)
+                        let t_val = (t_raw * l.tile_scale).clamp(0.0, 1.0);
+                        let t_shaped = shape_tile_weight(l, m, t_val, true);
+                        (l.opacity * m * t_shaped).clamp(0.0, 1.0)
                     } else {
-                        (l.opacity * l.layer_opacity * m_raw).clamp(0.0, 1.0)
+                        (l.opacity * l.layer_opacity * m).clamp(0.0, 1.0)
                     };
                     if weight <= 1e-4 {
                         continue;
@@ -853,7 +895,8 @@ pub fn bake_rgba_with(
 
         for i in 0..w * h {
             let Some(u2) = uv2_map[i] else { continue };
-            let m = mask_tex.map_or(1.0, |t| t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0));
+            let m_raw = mask_tex.map_or(1.0, |t| t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0));
+            let m = (m_raw * l.mask_scale).clamp(0.0, 1.0);
             if m <= 1e-4 {
                 continue;
             }
@@ -862,8 +905,10 @@ pub fn bake_rgba_with(
 
             match l.mode {
                 2 | 3 => {
-                    let denom = (1.0 - m.powf(l.pow_exp.max(0.01))).clamp(0.0, 1.0);
-                    let wt = (l.opacity * l.layer_opacity * m * sat_div(ts[0], denom) * ta).clamp(0.0, 1.0);
+                    // Modes 2 & 3 (`PS_DeferredPedTexturedNC` L1712-2001) have no
+                    // `pow`/`denom` division: `w = opacity * sat(Mask * mask_scale) * sat(Tile.r * tile_scale) * tint.a`.
+                    let t_val = (ts[0] * l.tile_scale).clamp(0.0, 1.0);
+                    let wt = (l.opacity * l.layer_opacity * m * t_val * ta).clamp(0.0, 1.0);
                     if wt <= 1e-4 {
                         continue;
                     }
@@ -876,8 +921,9 @@ pub fn bake_rgba_with(
                     hit = true;
                 }
                 6 => {
-                    let denom = (1.0 - m.powf(l.pow_exp.max(0.01))).clamp(0.0, 1.0);
-                    let wt = (l.opacity * m * sat_div(ts[3], denom)).clamp(0.0, 1.0);
+                    let t_val = (ts[3] * l.tile_scale).clamp(0.0, 1.0);
+                    let t_shaped = shape_tile_weight(l, m, t_val, false);
+                    let wt = (l.opacity * m * t_shaped).clamp(0.0, 1.0);
                     if wt <= 1e-4 {
                         continue;
                     }
@@ -911,7 +957,8 @@ pub fn bake_rgba_with(
                     hit = true;
                 }
                 8 => {
-                    let wt = (l.opacity * m * ts[0]).clamp(0.0, 1.0);
+                    let t_val = (ts[0] * l.tile_scale).clamp(0.0, 1.0);
+                    let wt = (l.opacity * m * t_val).clamp(0.0, 1.0);
                     if wt <= 1e-4 {
                         continue;
                     }
@@ -961,7 +1008,7 @@ pub fn bake_rgba_with(
                         let mut dy = 0.0f32;
                         for l in &norm_layers {
                             let Some(ntex) = tex_cache.get(&l.normal).and_then(|o| o.as_ref()) else { continue };
-                            let m = if l.mask != 0 {
+                            let m_raw = if l.mask != 0 {
                                 match tex_cache.get(&l.mask).and_then(|o| o.as_ref()) {
                                     Some(t) => t.sample(u2[0], u2[1], false)[0].clamp(0.0, 1.0),
                                     None => continue,
@@ -969,6 +1016,7 @@ pub fn bake_rgba_with(
                             } else {
                                 1.0
                             };
+                            let m = (m_raw * l.mask_scale).clamp(0.0, 1.0);
                             if m <= 1e-4 {
                                 continue;
                             }
@@ -1176,7 +1224,9 @@ mod tests {
             scale: [1.0, 1.0],
             offset: [0.0, 0.0],
             rotation_deg: 0.0,
-            pow_exp: 0.5,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
             w_bias: 0.0,
             w_scale: 1.0,
             delta_chromo: [0.15, -1.0, 0.5],
@@ -1227,6 +1277,8 @@ mod tests {
             scale: [1.0, 1.0],
             offset: [0.0, 0.0],
             rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
             pow_exp: 1.0,
             w_bias: 0.0,
             w_scale: 1.0,
@@ -1248,5 +1300,167 @@ mod tests {
         assert_eq!(n, 1);
         let p = &px[(4 * w + 4) * 4..(4 * w + 4) * 4 + 3];
         assert!(p[1] < 110 && p[0] > p[1], "expected reddish-brown Mode 6 multiply tint, got {p:?}");
+    }
+
+    #[test]
+    fn bake_mode2_no_mask_preserves_subtle_tile_values_without_binarizing() {
+        let (w, h) = (8, 8);
+        let mut px = vec![0u8; w * h * 4];
+        for c in px.chunks_exact_mut(4) {
+            c.copy_from_slice(&[200, 160, 130, 255]);
+        }
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        // Subtle 4/255 vein value on left half, stronger 180/255 vein core on right half.
+        let mut tile_px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 4 { 4u8 } else { 180u8 };
+                tile_px[(y * w + x) * 4..((y * w + x) * 4 + 4)].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let layer = OverlayLayer {
+            mode: 2,
+            slot: 4,
+            opacity: 0.25,
+            layer_opacity: 1.0,
+            mask: 0, // no mask -> m = 1.0 everywhere
+            tile: 1,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.0; 3],
+            normal_strength: 0.0,
+            use_gradient: false,
+            tint: 0xff8a_6900, // teal/blue vein tint
+            tint_amount: 1.0,
+            inks: [0; 3],
+            dark_range: 0.1,
+            bright_range: 0.55,
+            use_threshold: false,
+        };
+        let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[layer], DEFAULT_CHROMOPHORE, None, |hash| match hash {
+            1 => Some(Tex { w, h, px: tile_px.clone() }),
+            _ => None,
+        });
+        assert_eq!(n, 1);
+        // Subtle left pixel (tile=4/255) must stay almost unchanged (within 2 RGB units), NOT binarized!
+        let left = &px[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3];
+        assert!(left[0] >= 198 && left[1] >= 158, "subtle tile value must not binarize when mask==0, got {left:?}");
+        // Stronger right vein core should darken noticeably more than the left side.
+        let right = &px[(4 * w + 6) * 4..(4 * w + 6) * 4 + 3];
+        assert!(right[0] + 10 < left[0], "expected vein core darker than subtle edge, left={left:?} right={right:?}");
+    }
+
+    #[test]
+    fn bake_mode5_white_mask_ignores_bc1_border_noise_and_thresholds_freckles() {
+        let lut = synthetic_lut();
+        let (w, h) = (8, 8);
+        let mut px = vec![0u8; w * h * 4];
+        for c in px.chunks_exact_mut(4) {
+            c.copy_from_slice(&[190, 150, 125, 255]);
+        }
+        let uv0 = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mask_px = vec![255u8; w * h * 4]; // solid white face mask (m = 1.0)
+        // Left half has 2/255 BC1 border noise; right half has 230/255 mole/freckle peak.
+        let mut tile_px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 4 { 2u8 } else { 230u8 };
+                tile_px[(y * w + x) * 4..((y * w + x) * 4 + 4)].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let mole = OverlayLayer {
+            mode: 5,
+            slot: 15,
+            opacity: 1.0,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 2.5,
+            tile_scale: 1.8,
+            pow_exp: 1.0,
+            w_bias: 0.0,
+            w_scale: 1.0,
+            delta_chromo: [0.20, 0.0, 0.0],
+            normal_strength: 0.0,
+            use_gradient: false,
+            tint: 0,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.0,
+            bright_range: 0.0,
+            use_threshold: false,
+        };
+        let n = bake_rgba_with(&mut px, None, w, h, true, &uv0, &uv0, &idx, &[mole], [0.15, 0.5, 0.1], Some(&lut), |hash| match hash {
+            1 => Some(Tex { w, h, px: mask_px.clone() }),
+            2 => Some(Tex { w, h, px: tile_px.clone() }),
+            _ => None,
+        });
+        assert_eq!(n, 1);
+        // 2/255 BC1 noise must stay nearly invisible (not blown up to 1.0 crosshair lines).
+        let border = &px[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3];
+        assert!(border[0] >= 186 && border[1] >= 146, "BC1 border noise must not blow up at m=1, got {border:?}");
+        // Actual mole peak must darken clearly.
+        let peak = &px[(4 * w + 6) * 4..(4 * w + 6) * 4 + 3];
+        assert!(peak[0] < 160, "expected mole peak darkened, got {peak:?}");
+
+        // Thresholded freckles (use_threshold=true, w_bias=-0.6): mid noise 100/255=0.39 is cut to 0, peak 230/255=0.90 survives.
+        let mut px2 = vec![0u8; w * h * 4];
+        for c in px2.chunks_exact_mut(4) {
+            c.copy_from_slice(&[190, 150, 125, 255]);
+        }
+        let mut freckle_tile = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 4 { 100u8 } else { 230u8 };
+                freckle_tile[(y * w + x) * 4..((y * w + x) * 4 + 4)].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let freckles = OverlayLayer {
+            mode: 5,
+            slot: 15,
+            opacity: 0.5,
+            layer_opacity: 1.0,
+            mask: 1,
+            tile: 2,
+            normal: 0,
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            rotation_deg: 0.0,
+            mask_scale: 1.0,
+            tile_scale: 1.0,
+            pow_exp: 1.0,
+            w_bias: -0.6,
+            w_scale: 1.0,
+            delta_chromo: [0.20, 0.0, 0.5],
+            normal_strength: 0.0,
+            use_gradient: false,
+            tint: 0,
+            tint_amount: 0.5,
+            inks: [0; 3],
+            dark_range: 0.0,
+            bright_range: 0.0,
+            use_threshold: true,
+        };
+        let n2 = bake_rgba_with(&mut px2, None, w, h, true, &uv0, &uv0, &idx, &[freckles], [0.15, 0.5, 0.1], Some(&lut), |hash| match hash {
+            1 => Some(Tex { w, h, px: mask_px.clone() }),
+            2 => Some(Tex { w, h, px: freckle_tile.clone() }),
+            _ => None,
+        });
+        assert_eq!(n2, 1);
+        assert_eq!(&px2[(4 * w + 1) * 4..(4 * w + 1) * 4 + 3], &[190, 150, 125], "sub-threshold noise must stay untouched");
+        assert!(px2[(4 * w + 6) * 4 + 1] < 145, "above-threshold freckle peak must tint");
     }
 }
