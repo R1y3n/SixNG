@@ -2764,9 +2764,19 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             }
             for p in look_parts.iter().map(|(_, p)| p).chain(&hide_parts) {
                 let key = hide_twins.get(&p.drawable).unwrap_or(&p.drawable);
-                // a head's face and a body item's painted skin, where stored
-                if (matches!(p.slot.as_str(), "head" | "body upper" | "body lower") || sixng_core::pedlook::is_skin_insert(&p.slot)) && !p.skins.is_empty() {
-                    eo.part_skins.entry(key.clone()).or_insert_with(|| p.skins.iter().filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0)))).collect());
+                // a head's face, a body item's painted skin, or a non-preset
+                // MUV accessory's wardrobe Asset textures (e.g. bracelets/jewellery)
+                let skin_part = matches!(p.slot.as_str(), "head" | "body upper" | "body lower") || sixng_core::pedlook::is_skin_insert(&p.slot);
+                if (skin_part || p.preset.is_none()) && !p.skins.is_empty() {
+                    let pairs: Vec<(u64, u64)> = p
+                        .skins
+                        .iter()
+                        .filter_map(|(a, n)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(n, 16).unwrap_or(0))))
+                        .filter(|&(a, _)| skin_part || !matches!(a, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2))
+                        .collect();
+                    if !pairs.is_empty() {
+                        eo.part_skins.entry(key.clone()).or_insert(pairs);
+                    }
                 }
                 // tattoos, makeup and body marks the outfit bakes into the skin
                 if !p.decorations.is_empty() {

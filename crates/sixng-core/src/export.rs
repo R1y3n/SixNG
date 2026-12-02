@@ -2612,6 +2612,47 @@ pub(crate) fn build_drawable(a: &ArchiveInfo, e: &Entry, r: &Resource, info: &cr
                 mm["tint_applied"] = false.into();
             }
         }
+    } else if o.png {
+        // Non-preset MUV accessories (e.g. bracelets/jewellery) that received
+        // Asset.Albedo/Normal + Asset.Material spec map (`R = metallic`,
+        // `G = roughness`): pack into glTF `metallicRoughnessTexture` (`G` =
+        // roughness, `B` = metallic) so metallic jewellery renders metallic
+        // instead of default matte clay.
+        if let Some(spec_h) = head
+            .as_ref()
+            .and_then(|(_, rec)| rec["muv_pbr_spec"].as_str())
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+        {
+            let set = crate::ttpf::global(&game_root(a));
+            if let Some((store, t)) = set.get(spec_h) {
+                if let Ok((raw, sw, sh)) = store.data(t).and_then(|d| crate::ttpf::decode_rgba(t, &d, 0)) {
+                    let tdir = o.out.join("textures").join("ttpf");
+                    let _ = fs::create_dir_all(&tdir);
+                    let p_mr = tdir.join(format!("{spec_h:016x}_muv_mr.png"));
+                    let ok = if !o.force && p_mr.exists() {
+                        true
+                    } else {
+                        let mut mr = vec![255u8; (sw as usize) * (sh as usize) * 4];
+                        for (src, dst) in raw.chunks_exact(4).zip(mr.chunks_exact_mut(4)) {
+                            dst[0] = 255;
+                            dst[1] = src[1]; // G = roughness
+                            dst[2] = src[0]; // B = metallic (from R)
+                            dst[3] = 255;
+                        }
+                        texture::save_png(&p_mr, &mr, sw, sh).is_ok()
+                    };
+                    if ok {
+                        let up = dir.strip_prefix(&o.out).map_or(0, |p| p.components().count());
+                        let mr_uri = format!("{}{}", "../".repeat(up), rel(&o.out, &p_mr));
+                        for (s, st) in info.shaders.iter().zip(shader_tex.iter_mut()) {
+                            if crate::fabric::is_muv_shader(&s.name_hash) && st.metallic_roughness.is_none() {
+                                st.metallic_roughness = Some(mr_uri.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     // decorations, once the meshes and garment fabric are decoded: skin
     // tattoos/makeup bake into the head/body diffuse (upper body in UV1);
@@ -3559,6 +3600,65 @@ fn head_skin_shaders(a: &ArchiveInfo, e: &Entry, shaders: &[crate::drawable::Sha
         // a shader has its colour texture when the one it binds is in a store
         let stored = |t: &crate::drawable::TexRef| u64::from_str_radix(&t.hash64, 16).is_ok_and(|h| set.get(h).is_some());
         let has_albedo = |s: &crate::drawable::Shader| s.textures.iter().any(|t| ALBEDO_PARAMS.contains(&t.param_hash.as_str()) && stored(t));
+        let any_muv = shaders.iter().any(|s| crate::fabric::is_muv_shader(&s.name_hash));
+        // Non-preset `ped_standard_*muv*` wearables (e.g. jewellery/bracelets
+        // with `GarmentPreset == 0` whose drawable binds a generic noise
+        // `speculartex` and a 4x4 flat placeholder `bumptex`) carry their real
+        // packed shade/alpha map in `Asset.Albedo`, tangent normal in
+        // `Asset.Normal`, and metallic/roughness spec map in `Asset.Material`
+        // (`skinspec`). Inject them into `speculartex` + `bumptex` so both
+        // `bake_ped_tint` and glTF PBR metallicRoughness render them cleanly.
+        let low_name = name.to_ascii_lowercase();
+        if any_muv && !o.part_presets.contains_key(&low_name) {
+            let bump_is_placeholder = |s: &crate::drawable::Shader| {
+                s.textures
+                    .iter()
+                    .find(|t| t.param_hash == "1e77bf4c")
+                    .and_then(|t| u64::from_str_radix(&t.hash64, 16).ok())
+                    .and_then(|h| set.get(h))
+                    .is_none_or(|(_, t)| t.width <= 8 && t.height <= 8)
+            };
+            let real_skin = list
+                .iter()
+                .find(|&&(alb, _)| !matches!(alb, 0x2e67_9672_2388_9f9d | 0xd228_8f45_8ac8_c7e2) && set.get(alb).is_some());
+            if let (Some(&(alb, nrm)), true) = (real_skin, shaders.iter().any(|s| crate::fabric::is_muv_shader(&s.name_hash) && bump_is_placeholder(s))) {
+                let nrm = list.iter().find(|s| s.0 == alb && s.1 != 0 && set.get(s.1).is_some()).map_or(nrm, |s| s.1);
+                let spec = crate::skinspec::get(&game_root(a)).ok().and_then(|t| t.of_albedo(alb));
+                let sh = shaders
+                    .iter()
+                    .map(|s| {
+                        let mut s = s.clone();
+                        if crate::fabric::is_muv_shader(&s.name_hash) && bump_is_placeholder(&s) {
+                            s.textures.retain(|t| t.param_hash != crate::skinspec::SLOT_SPEC);
+                            s.textures.push(tex(crate::skinspec::SLOT_SPEC, alb));
+                            if nrm != 0 && set.get(nrm).is_some() {
+                                s.textures.retain(|t| t.param_hash != "1e77bf4c");
+                                s.textures.push(tex("1e77bf4c", nrm));
+                            }
+                        }
+                        s
+                    })
+                    .collect();
+                let mut rec = serde_json::json!({
+                    "source": "outfit item (muv accessory)",
+                    "group": "",
+                    "index": 0,
+                    "count": 1,
+                    "albedo": format!("{alb:016x}"),
+                    "normal": format!("{nrm:016x}"),
+                });
+                if let Some(sp) = spec.filter(|sp| sp.spec != 0 && set.get(sp.spec).is_some()) {
+                    rec["muv_pbr_spec"] = format!("{:016x}", sp.spec).into();
+                    rec["spec"] = serde_json::json!({
+                        "material": format!("{:016x}", sp.material),
+                        "speculartex": format!("{:016x}", sp.spec),
+                        "speculartex2": format!("{:016x}", sp.spec2),
+                    });
+                }
+                return Some((sh, rec));
+            }
+            return None;
+        }
         if let (Some(&(alb, nrm)), true) = (list.iter().find(|s| set.get(s.0).is_some()), shaders.iter().any(|s| !has_albedo(s))) {
             // Body items list their colour texture twice, the first time
             // without a normal map: take the normal from the entry that has one.

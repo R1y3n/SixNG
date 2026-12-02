@@ -50,6 +50,15 @@ pub const PED_MUV_ALPHA_SHADERS: &[&str] = &[
     "ff74d1ad", // ped_standard_lod_muv_alpha
 ];
 
+/// `ped_standard_muv*` opaque shader name hashes (layered fabric / wearable
+/// multi-UV shader variants).
+pub const PED_MUV_OPAQUE_SHADERS: &[&str] = &[
+    "d5ed50f4", // ped_standard_muv
+    "dd5f5fb4", // ped_standard_muv_secmo
+    "73055d06", // ped_standard_muv_blendshape
+    "ea8d09d0", // ped_standard_lod_muv
+];
+
 pub fn is_muv_cutout(shader_hash: &str) -> bool {
     PED_MUV_CUTOUT_SHADERS.contains(&shader_hash)
 }
@@ -60,6 +69,14 @@ pub fn is_muv_alpha(shader_hash: &str) -> bool {
 
 pub fn is_muv_cutout_or_alpha(shader_hash: &str) -> bool {
     is_muv_cutout(shader_hash) || is_muv_alpha(shader_hash)
+}
+
+/// True when `shader_hash` is any `ped_standard_*muv*` shader (opaque, cutout,
+/// or alpha).
+pub fn is_muv_shader(shader_hash: &str) -> bool {
+    PED_MUV_OPAQUE_SHADERS.contains(&shader_hash)
+        || is_muv_cutout_or_alpha(shader_hash)
+        || crate::names::shader(shader_hash).is_some_and(|n| n.contains("_muv"))
 }
 
 /// Apply `ped_standard_muv_cutout`'s `hardalphablend` sharpening around `0.5`:
@@ -1592,5 +1609,20 @@ mod tests {
         ];
         let mut diff_n = vec![20, 40, 120, 255].repeat(8 * 8);
         assert_eq!(bake_stitches(8, 8, &mut diff_n, None, None, &neg_u, &border_atlas, &params), 0);
+    }
+
+    #[test]
+    fn is_muv_shader_recognises_opaque_cutout_and_alpha_variants() {
+        for h in PED_MUV_OPAQUE_SHADERS {
+            assert!(is_muv_shader(h), "opaque MUV hash {h} must match");
+        }
+        for h in PED_MUV_CUTOUT_SHADERS {
+            assert!(is_muv_shader(h), "cutout MUV hash {h} must match");
+        }
+        for h in PED_MUV_ALPHA_SHADERS {
+            assert!(is_muv_shader(h), "alpha MUV hash {h} must match");
+        }
+        assert!(!is_muv_shader("00000000"));
+        assert!(!is_muv_shader("d00219c7")); // ped_skin
     }
 }
