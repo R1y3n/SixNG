@@ -559,6 +559,104 @@ fn storage_fs(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 impl SceneBinds {
+    pub fn dummy(device: &wgpu::Device, queue: &wgpu::Queue, shadows: &crate::shadow::ShadowGpu) -> Self {
+        let tex2 = |label: &str, w: u32, h: u32| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FMT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            t.create_view(&Default::default())
+        };
+        let tex3 = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dummy ap"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: HDR_FMT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let scene_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dummy scene ub"),
+            size: std::mem::size_of::<SceneU>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let state = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dummy scene state"),
+            size: 16 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("dummy clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let repeat = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("dummy repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let water_a = tex2("dummy water a", 1, 1);
+        let water_b = tex2("dummy water b", 1, 1);
+        let cloud_noise = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dummy cloud noise"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let lights = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dummy lights"),
+            size: (crate::lights::MAX_LIGHTS * std::mem::size_of::<crate::lights::GpuLight>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let light_grid = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dummy light grid"),
+            size: (crate::lights::GRID_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let _ = queue; // unused but kept for symmetry
+        Self {
+            scene_ub,
+            trans: tex2("dummy trans", 1, 1),
+            sky: tex2("dummy sky", 1, 1),
+            ap: tex3,
+            state,
+            sampler,
+            shadow_ub: shadows.ub.clone(),
+            shadow: shadows.array.clone(),
+            shadow_cmp: shadows.cmp.clone(),
+            water_a,
+            water_b,
+            lights,
+            light_grid,
+            cloud_noise,
+            repeat,
+        }
+    }
+
     pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 15] {
         [
             wgpu::BindGroupEntry { binding: 6, resource: self.scene_ub.as_entire_binding() },
@@ -671,7 +769,21 @@ fn tex(device: &wgpu::Device, label: &str, w: u32, h: u32, d: u32, dim: wgpu::Te
 }
 
 impl Atmosphere {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, shadows: &crate::shadow::ShadowGpu) -> Self {
+    pub fn supported(device: &wgpu::Device) -> bool {
+        let l = device.limits();
+        l.max_storage_buffers_per_shader_stage >= 1
+            && l.max_storage_textures_per_shader_stage >= 1
+            && l.max_storage_buffer_binding_size >= 256
+            && l.max_compute_invocations_per_workgroup >= 64
+            && l.max_compute_workgroup_size_x >= 8
+            && l.max_compute_workgroup_size_y >= 8
+    }
+
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, shadows: &crate::shadow::ShadowGpu) -> Option<Self> {
+        if !Self::supported(device) {
+            eprintln!("[atmo] disabled: device does not support required compute/storage limits");
+            return None;
+        }
         let src = format!("{}\n{}", include_str!("atmo_common.wgsl"), include_str!("atmo.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("atmosphere"),
@@ -887,7 +999,7 @@ impl Atmosphere {
             })
         });
         let water_views = [0, 1].map(|k| water_tex[k].create_view(&Default::default()));
-        Atmosphere {
+        Some(Atmosphere {
             water_tex,
             water_box: [0.0; 4],
             t0: std::time::Instant::now(),
@@ -975,7 +1087,7 @@ impl Atmosphere {
             medium_key: None,
             frame: 0,
             reset: 3,
-        }
+        })
     }
 
     /// Uploads the water maps (ground height, fog scattering and

@@ -1145,8 +1145,10 @@ pub struct Renderer3D {
     /// Draw calls of the coverage fallbacks in the last frame: models, cells.
     pub fb_draws: [u32; 2],
     /// The scene's atmosphere, exposure and post chain (atmo.rs); the model
-    /// viewer only binds its resources.
-    atmo: crate::atmo::Atmosphere,
+    /// viewer only binds its resources. None on downlevel devices that do not
+    /// support the required compute/storage features.
+    atmo: Option<crate::atmo::Atmosphere>,
+    scene_binds: crate::atmo::SceneBinds,
     /// HDR frame with the game's sky and light (the 3D map).
     hdr: bool,
     /// Model Viewer HDR target (`Rgba16Float`) -> thresholded bloom + ACES 1.3 RGC post pass.
@@ -1507,7 +1509,7 @@ impl Renderer3D {
     /// `COLOR_FMT` if the adapter does not advertise `Rgba16Float` 4x MSAA),
     /// and the sun shadow map on (SIXNG_SHADOWS=0 turns shadows off;
     /// SIXNG_BLOOM=0 disables bloom).
-    pub fn new_viewer(rs: &egui_wgpu::RenderState) -> Self {
+    pub fn new_viewer(rs: &egui_wgpu::RenderState) -> Option<Self> {
         let postfx = hdr_msaa_supported(&rs.adapter);
         if !postfx {
             eprintln!("[viewer] Rgba16Float 4x MSAA unsupported on this adapter; falling back to sRGB target");
@@ -1517,16 +1519,30 @@ impl Renderer3D {
 
     /// The 3D map's renderer: HDR frame with the game's sky, light and
     /// exposure (atmo.rs), tone mapped for display.
-    pub fn new_map(rs: &egui_wgpu::RenderState) -> Self {
+    pub fn new_map(rs: &egui_wgpu::RenderState) -> Option<Self> {
         Self::new_with(rs, true, false, false)
     }
 
     /// `sun_default`: the sun shadow map is on unless SIXNG_SHADOWS says otherwise.
-    fn new_with(rs: &egui_wgpu::RenderState, hdr: bool, sun_default: bool, viewer_postfx: bool) -> Self {
+    fn new_with(rs: &egui_wgpu::RenderState, hdr: bool, sun_default: bool, viewer_postfx: bool) -> Option<Self> {
         let device = &rs.device;
-        let color_fmt = if hdr || viewer_postfx { crate::atmo::HDR_FMT } else { COLOR_FMT };
+        let l = device.limits();
+        if l.max_storage_buffers_per_shader_stage < 2 || l.max_uniform_buffer_binding_size < 256 {
+            eprintln!("[render3d] disabled: device lacks required storage-buffer support for 3D renderer");
+            return None;
+        }
         let shadow = crate::shadow::ShadowGpu::new(device, hdr, std::mem::size_of::<FrameU>() as u64);
         let atmo = crate::atmo::Atmosphere::new(device, &rs.queue, &shadow);
+        let (hdr, viewer_postfx, color_fmt) = if atmo.is_none() {
+            eprintln!("[render3d] atmosphere/postcompute unsupported on this device; falling back to basic renderer");
+            (false, false, COLOR_FMT)
+        } else {
+            (hdr, viewer_postfx, if hdr || viewer_postfx { crate::atmo::HDR_FMT } else { COLOR_FMT })
+        };
+        let scene_binds = atmo
+            .as_ref()
+            .map(|a| a.binds.clone())
+            .unwrap_or_else(|| crate::atmo::SceneBinds::dummy(device, &rs.queue, &shadow));
         let mut shader_src = format!("{}\n{}", include_str!("atmo_common.wgsl"), include_str!("shader.wgsl"));
         let mut rt = crate::gpu_rt::supported(device)
             .then(|| crate::gpu_rt::RtScene::new(device, &rs.queue));
@@ -2147,11 +2163,11 @@ impl Renderer3D {
             mapped_at_creation: false,
         });
         // the shadow pass's own frame group: the light's matrices, and a 1-texel map in place of the one it draws
-        let shadow_frame_bg = frame_bind_group(device, &bgl_frame, &shadow_ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &atmo.binds, &hair_luts, &(shadow_tex(1), shadow_sampler.clone(), shadow_tex(1)));
+        let shadow_frame_bg = frame_bind_group(device, &bgl_frame, &shadow_ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &scene_binds, &hair_luts, &(shadow_tex(1), shadow_sampler.clone(), shadow_tex(1)));
         let shadow_extra: Vec<(wgpu::Buffer, wgpu::BindGroup)> = (0..if sun_maps { 15 } else { 0 })
             .map(|_| {
                 let ub = device.create_buffer(&wgpu::BufferDescriptor { label: Some("shadow frame ub"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-                let bg = frame_bind_group(device, &bgl_frame, &ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &atmo.binds, &hair_luts, &(shadow_tex(1), shadow_sampler.clone(), shadow_tex(1)));
+                let bg = frame_bind_group(device, &bgl_frame, &ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &scene_binds, &hair_luts, &(shadow_tex(1), shadow_sampler.clone(), shadow_tex(1)));
                 (ub, bg)
             })
             .collect();
@@ -2175,7 +2191,7 @@ impl Renderer3D {
         // The camera depth pre-pass (with the sun shadow map): the same depth-only draw from the eye, read by the
         // lighting for the game's strand openness test and a screen-space occlusion of the ambient light.
         let depth_ub = device.create_buffer(&wgpu::BufferDescriptor { label: Some("depth pre-pass frame ub"), size: std::mem::size_of::<FrameU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let depth_frame_bg = frame_bind_group(device, &bgl_frame, &depth_ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &atmo.binds, &hair_luts, &(shadow_tex(1), shadow_sampler.clone(), shadow_tex(1)));
+        let depth_frame_bg = frame_bind_group(device, &bgl_frame, &depth_ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &scene_binds, &hair_luts, &(shadow_tex(1), shadow_sampler.clone(), shadow_tex(1)));
         let pipe_cam_depth = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("camera depth pre-pass"),
             layout: Some(&layout_2),
@@ -2221,8 +2237,8 @@ impl Renderer3D {
                 cache: None,
             })
         });
-        let default_frame_bg = frame_bind_group(device, &bgl_frame, &frame_ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &atmo.binds, &hair_luts, &sun_map);
-        let stand_in = crate::atmo::SceneBinds { shadow: shadow.stand_in.clone(), ..atmo.binds.clone() };
+        let default_frame_bg = frame_bind_group(device, &bgl_frame, &frame_ub, &dummy_joints, &sampler, &stickers.none, &stickers.view, &stickers.sampler, &scene_binds, &hair_luts, &sun_map);
+        let stand_in = crate::atmo::SceneBinds { shadow: shadow.stand_in.clone(), ..scene_binds.clone() };
         let shadow_bgs = shadow
             .frame_ubs
             .iter()
@@ -2495,7 +2511,7 @@ impl Renderer3D {
             [opaque, fb, shadow, solid, decal, decal_blend, blend]
         });
         let gd = gd.filter(|_| gd_pipes.is_some());
-        Renderer3D {
+        Some(Renderer3D {
             gd,
             gd_pipes,
             gd_args: None,
@@ -2570,11 +2586,12 @@ impl Renderer3D {
             map_glass: false,
             fb_draws: [0, 0],
             atmo,
+            scene_binds,
             hdr,
             viewer_postfx,
             sky: None,
             last_frame: None,
-        }
+        })
     }
 
     /// Upload a CPU model (meshes, materials, textures, skeleton).
@@ -2591,7 +2608,7 @@ impl Renderer3D {
             Ok(l) if l.len() == 4 => {
                 self.hair_luts = l.iter().enumerate().map(|(i, t)| hair_texture(&rs.device, &rs.queue, t.w, t.h, t.d, i != 2, &t.rgba16())).collect();
                 // models without joints of their own are drawn with the shared frame group
-                self.default_frame_bg = frame_bind_group(&rs.device, &self.bgl_frame, &self.frame_ub, &self.dummy_joints, &self.sampler, &self.stickers.none, &self.stickers.view, &self.stickers.sampler, &self.atmo.binds, &self.hair_luts, &self.sun_map);
+                self.default_frame_bg = frame_bind_group(&rs.device, &self.bgl_frame, &self.frame_ub, &self.dummy_joints, &self.sampler, &self.stickers.none, &self.stickers.view, &self.stickers.sampler, &self.scene_binds, &self.hair_luts, &self.sun_map);
                 if std::env::var_os("SIXNG_DEBUG_HAIR").is_some() {
                     eprintln!("[hair] lighting tables: {:?}", l.iter().map(|t| (t.w, t.h, t.d, t.ch, t.v.iter().cloned().fold(0.0f32, f32::max))).collect::<Vec<_>>());
                 }
@@ -2645,7 +2662,7 @@ impl Renderer3D {
             stickers: self.stickers.clone(),
             hair_luts: self.hair_luts.clone(),
             sun_map: self.sun_map.clone(),
-            scene: self.atmo.binds.clone(),
+            scene: self.scene_binds.clone(),
             gd: self.gd.clone(),
         }
     }
@@ -3628,7 +3645,7 @@ impl Renderer3D {
             rs.queue.write_buffer(buf, 0, bytemuck::cast_slice(&recs[..n]));
         }
         self.bump_accum(bytemuck::cast_slice(&recs[..n]));
-        gm.frame_bg = frame_bind_group(&rs.device, &self.bgl_frame, &self.frame_ub, &gm.joints_buf, &self.sampler, buf, pictures.unwrap_or(&self.stickers.view), &self.stickers.sampler, &self.atmo.binds, &self.hair_luts, &self.sun_map);
+        gm.frame_bg = frame_bind_group(&rs.device, &self.bgl_frame, &self.frame_ub, &gm.joints_buf, &self.sampler, buf, pictures.unwrap_or(&self.stickers.view), &self.stickers.sampler, &self.scene_binds, &self.hair_luts, &self.sun_map);
     }
 
     /// Write a skeleton's joint matrices into a model's joints buffer. A
@@ -3848,7 +3865,7 @@ impl Renderer3D {
         // the same size (e.g. toggling accumulate or FG 2x), `atmo.post` must
         // rebind to the new `resolve_view` instead of sampling the old dropped one.
         let prev_egui_id = self.target.take().map(|t| t.egui_id);
-        self.atmo.invalidate_post();
+        if let Some(atmo) = &mut self.atmo { atmo.invalidate_post(); }
         self.accum_n = 0;
         self.frame_gen_state.reset();
         let device = &rs.device;
@@ -5203,19 +5220,19 @@ impl Renderer3D {
     /// Snap the exposure to the metered value over the next frames (a jump
     /// in weather or place).
     pub fn reset_exposure(&mut self) {
-        self.atmo.reset = 3;
+        if let Some(atmo) = &mut self.atmo { atmo.reset = 3; }
     }
 
     /// Uploads the water maps (fog atlas and water height map) for the
     /// map's water.
     pub fn set_water_maps(&mut self, queue: &wgpu::Queue, m: &sixng_core::water::ViewMaps, ground: Option<&dyn Fn(f32, f32) -> Option<f32>>) {
-        self.atmo.set_water_maps(queue, m, ground);
+        if let Some(atmo) = &mut self.atmo { atmo.set_water_maps(queue, m, ground); }
     }
 
     /// Uploads the placed lights near the camera for the HDR shading
     /// (lights.rs `pack`; an empty grid turns them off).
     pub fn set_lights(&self, queue: &wgpu::Queue, lights: &[crate::lights::GpuLight], grid: &[u32]) {
-        self.atmo.set_lights(queue, lights, grid);
+        if let Some(atmo) = &self.atmo { atmo.set_lights(queue, lights, grid); }
     }
 
     pub fn render(
@@ -5498,17 +5515,19 @@ impl Renderer3D {
             if viewer_tonemap { 1.0 } else { 0.0 },
             0.0,
         ]);
-        self.atmo.update_with_viewer_post(
-            queue,
-            sky.as_ref(),
-            cam.proj(aspect) * cam.view(),
-            cam.eye(),
-            size,
-            dt,
-            viewer_post,
-        );
-        if let Some(sky) = &sky {
-            self.atmo.compute(&mut enc, sky);
+        if let Some(atmo) = &mut self.atmo {
+            atmo.update_with_viewer_post(
+                queue,
+                sky.as_ref(),
+                cam.proj(aspect) * cam.view(),
+                cam.eye(),
+                size,
+                dt,
+                viewer_post,
+            );
+            if let Some(sky) = &sky {
+                atmo.compute(&mut enc, sky);
+            }
         }
         gmark(&self.gpu_timer, &mut enc, 1);
         for c in &MESH_CULLED {
@@ -5846,20 +5865,22 @@ impl Renderer3D {
             }
         }
         gmark(&self.gpu_timer, &mut enc, 3);
-        if self.hdr {
-            if let (Some(_), Some(d)) = (&sky, &t.display) {
-                self.atmo.post(device, &mut enc, &t.resolve_view, &d.1, size);
-            }
-        } else if self.viewer_postfx {
-            if let Some(d) = &t.display {
-                self.atmo.post_viewer(
-                    device,
-                    &mut enc,
-                    &t.resolve_view,
-                    &d.1,
-                    size,
-                    viewer_tonemap && viewer_bloom > 1e-4,
-                );
+        if let Some(atmo) = &mut self.atmo {
+            if self.hdr {
+                if let (Some(_), Some(d)) = (&sky, &t.display) {
+                    atmo.post(device, &mut enc, &t.resolve_view, &d.1, size);
+                }
+            } else if self.viewer_postfx {
+                if let Some(d) = &t.display {
+                    atmo.post_viewer(
+                        device,
+                        &mut enc,
+                        &t.resolve_view,
+                        &d.1,
+                        size,
+                        viewer_tonemap && viewer_bloom > 1e-4,
+                    );
+                }
             }
         }
         if let (Some(a), Some(at)) = (&self.accum, &t.accum) {

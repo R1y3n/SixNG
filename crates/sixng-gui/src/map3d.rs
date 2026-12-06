@@ -2822,19 +2822,26 @@ impl Map3D {
                     "[map3d] adapter {} ({:?}, {:?}) present {:?}",
                     ai.name, ai.backend, ai.device_type, rs.target_format
                 );
-                let mut ren = Renderer3D::new_map(rs);
-                ren.shadows = !self.no_shadows;
-                self.renderer = Some(ren);
-                let bc = rs
-                    .device
-                    .features()
-                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
-                    && std::env::var_os("SIXNG_MAP_NO_BC").is_none();
-                self.shared.bc.store(bc, Ordering::Relaxed);
-                eprintln!(
-                    "[map3d] block-compressed textures: {}",
-                    if bc { "on" } else { "off" }
-                );
+                match Renderer3D::new_map(rs) {
+                    Some(mut ren) => {
+                        ren.shadows = !self.no_shadows;
+                        self.renderer = Some(ren);
+                        let bc = rs
+                            .device
+                            .features()
+                            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+                            && std::env::var_os("SIXNG_MAP_NO_BC").is_none();
+                        self.shared.bc.store(bc, Ordering::Relaxed);
+                        eprintln!(
+                            "[map3d] block-compressed textures: {}",
+                            if bc { "on" } else { "off" }
+                        );
+                    }
+                    None => {
+                        ui.label("3D renderer unavailable on this device (missing required GPU features).");
+                        return;
+                    }
+                }
             }
             let gpu = Gpu {
                 device: rs.device.clone(),
