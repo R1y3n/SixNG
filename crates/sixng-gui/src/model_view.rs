@@ -2686,7 +2686,7 @@ impl ModelView {
             match r {
                 Ok((built, tables)) => {
                     if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
                     // strands are lit with the game's hair tables
                     if let Some(note) = ren.load_hair_luts(rs, std::path::Path::new(&self.game)) {
                         eprintln!("[hair] {note}");
@@ -5725,7 +5725,7 @@ impl ModelView {
                         .map(|o| o.source == l.source)
                         .unwrap_or(false);
                 if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
                 let mut g = ren.upload(rs, &l.model, &[]);
                 ren.ensure_edges(rs, &mut g, &l.model);
                 if !keep_cam {
@@ -6361,7 +6361,7 @@ impl ModelView {
         if let Some(ls) = self.brake_pending.lock().unwrap().take() {
             self.brake_loading = false;
             if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
             self.brakes = ls.iter().map(|(disc, on, l)| (*disc, *on, ren.upload(rs, &l.model, &[]))).collect();
         }
         let spots: Vec<(String, Vec3, f32)> = self
@@ -6697,7 +6697,7 @@ impl ModelView {
         }
         self.part_look_done = Some((l.model.path.clone(), idx));
         if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
         let mut g = ren.upload(rs, &l.model, &[]);
         ren.ensure_edges(rs, &mut g, &l.model);
         self.gpu = Some(g);
@@ -6863,7 +6863,7 @@ impl ModelView {
         }
         let (Some(l), Some(g)) = (&self.loaded, self.gpu.as_mut()) else { return };
         if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
         let parts: Vec<String> = l.info["assembled_from"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let key = crate::livery::vehicle_key(&crate::vehicle_db::model_key(&l.source));
         // the fitted rim and tyre, drawn apart from the vehicle: a tyre's
@@ -7003,7 +7003,7 @@ impl ModelView {
             let c = self.rim_colour;
             self.rim_applied = c;
             if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
             self.wheels = self
                 .wheel_src
                 .iter()
@@ -8050,7 +8050,7 @@ impl ModelView {
             (veh_ctr, ground_y)
         });
         if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
         if let Some(g) = &self.gpu {
             if !skin.is_empty() {
                 ren.set_joints(rs, g, &skin);
@@ -8135,7 +8135,7 @@ impl ModelView {
         self.update_hair(rs, &ctx);
         let viewer_sky = self.viewer_sky();
         if self.renderer.is_none() { self.renderer = Renderer3D::new_viewer(rs); }
-            let Some(ren) = self.renderer.as_mut() else { ui.label("3D renderer unavailable on this device"); return; };
+        let Some(ren) = self.renderer.as_mut() else { eprintln!("[gui] 3D renderer unavailable on this device"); return; };
         let is_char = self.loaded.as_ref().is_some_and(|l| l.look.is_some());
         let char_head = self.loaded.as_ref().filter(|l| l.look.is_some()).map(|l| {
             let head_idx = l.model.joints.iter().position(|j| j.name == "SKEL_Head");
