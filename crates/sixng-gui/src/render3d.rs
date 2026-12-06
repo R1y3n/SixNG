@@ -1524,11 +1524,34 @@ impl Renderer3D {
     }
 
     /// `sun_default`: the sun shadow map is on unless SIXNG_SHADOWS says otherwise.
+    fn renderer_supported(device: &wgpu::Device) -> Result<(), String> {
+        let l = device.limits();
+        // Fixed layout needs (frame + material + scene-depth groups):
+        // fragment sampled textures: 14 (frame) + 8 (material) + 1 (scene depth, blend) = 23
+        // fragment samplers: 6 (frame)
+        // fragment storage buffers: 4 (frame: stickers, scene state, lights, light grid)
+        // vertex storage buffers: 2 (joints, scene state)
+        let need = [
+            ("max_sampled_textures_per_shader_stage", l.max_sampled_textures_per_shader_stage, 23u32),
+            ("max_samplers_per_shader_stage", l.max_samplers_per_shader_stage, 6u32),
+            ("max_storage_buffers_per_shader_stage", l.max_storage_buffers_per_shader_stage, 4u32),
+            ("max_uniform_buffers_per_shader_stage", l.max_uniform_buffers_per_shader_stage, 2u32),
+            ("max_uniform_buffer_binding_size", l.max_uniform_buffer_binding_size, std::mem::size_of::<FrameU>() as u32),
+            ("max_storage_buffer_binding_size", l.max_storage_buffer_binding_size, 256u32),
+            ("max_bind_groups", l.max_bind_groups, 4u32),
+        ];
+        for (name, got, want) in need {
+            if got < want {
+                return Err(format!("{name}={got}, need>={want}"));
+            }
+        }
+        Ok(())
+    }
+
     fn new_with(rs: &egui_wgpu::RenderState, hdr: bool, sun_default: bool, viewer_postfx: bool) -> Option<Self> {
         let device = &rs.device;
-        let l = device.limits();
-        if l.max_storage_buffers_per_shader_stage < 2 || l.max_uniform_buffer_binding_size < 256 {
-            eprintln!("[render3d] disabled: device lacks required storage-buffer support for 3D renderer");
+        if let Err(reason) = Self::renderer_supported(device) {
+            eprintln!("[render3d] 3D renderer disabled on this device ({reason})");
             return None;
         }
         let shadow = crate::shadow::ShadowGpu::new(device, hdr, std::mem::size_of::<FrameU>() as u64);
