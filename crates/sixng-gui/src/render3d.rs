@@ -1500,7 +1500,7 @@ fn hdr_msaa_supported(adapter: &wgpu::Adapter) -> bool {
 }
 
 impl Renderer3D {
-    pub fn new(rs: &egui_wgpu::RenderState) -> Self {
+    pub fn new(rs: &egui_wgpu::RenderState) -> Option<Self> {
         Self::new_with(rs, false, false, false)
     }
 

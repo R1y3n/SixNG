@@ -238,7 +238,8 @@ impl Thumbs {
         if model.meshes.is_empty() {
             return None;
         }
-        let ren = self.renderer.get_or_insert_with(|| Renderer3D::new(rs));
+        if self.renderer.is_none() { self.renderer = Renderer3D::new(rs); }
+        let ren = self.renderer.as_mut()?;
         let g = ren.upload(rs, model, &[]);
         let mut cam = Camera::default();
         cam.frame_bbox(g.bbox[0], g.bbox[1]);
